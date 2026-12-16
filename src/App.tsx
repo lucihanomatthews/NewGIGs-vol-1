@@ -1,0 +1,11717 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import React, { useEffect, useRef, useState } from 'react';
+import L from 'leaflet';
+import 'leaflet/dist/leaflet.css';
+import { Search, Crosshair, Plus, Minus, Globe, Loader2, Users, Map, User as UserIcon, Wrench, Hammer, Settings, Compass, MapPin, Scissors, Ruler, PlusCircle, CheckCircle2, Phone, Briefcase, Star, X, Sparkles, Mail, Edit3, ShieldCheck, Navigation, ExternalLink, Eye, EyeOff, Download, Camera, Upload, Lock, LogOut, Volume2, VolumeX, Car, Trophy, Clock, AlertCircle, ThumbsUp, Check, Award, Power, Trash2, Store, Tag, Share2, Copy, FileText, Maximize2, ZoomIn, ZoomOut, Link2, XCircle, Snowflake, Image as ImageIcon, ShoppingBag, Coins, Calendar, ChevronLeft, ChevronRight, Bell, Info, Wallet, Menu, Smartphone, Landmark } from 'lucide-react';
+
+import { initializeApp } from 'firebase/app';
+import { getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged, signInWithEmailAndPassword, createUserWithEmailAndPassword } from 'firebase/auth';
+import { getFirestore, doc, setDoc, getDoc, getDocs, query, where, collection, addDoc, onSnapshot, getDocFromServer, updateDoc, deleteDoc, limit } from 'firebase/firestore';
+import firebaseConfig from '../firebase-applet-config.json';
+import splashWallpaperImg from './assets/images/newgigs_splash_wallpaper_1797416528215.jpg';
+
+const app = initializeApp(firebaseConfig);
+export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+export const auth = getAuth(app);
+
+enum OperationType {
+  CREATE = 'create',
+  UPDATE = 'update',
+  DELETE = 'delete',
+  LIST = 'list',
+  GET = 'get',
+  WRITE = 'write',
+}
+
+interface FirestoreErrorInfo {
+  error: string;
+  operationType: OperationType;
+  path: string | null;
+  authInfo: {
+    userId?: string | null;
+    email?: string | null;
+    emailVerified?: boolean | null;
+    isAnonymous?: boolean | null;
+    tenantId?: string | null;
+    providerInfo?: {
+      providerId?: string | null;
+      email?: string | null;
+    }[];
+  };
+}
+
+function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null): never {
+  const errMsg = error instanceof Error ? error.message : String(error);
+  const isQuota = /quota|RESOURCE_EXHAUSTED|Free daily read units/i.test(errMsg);
+  const errInfo: FirestoreErrorInfo = {
+    error: errMsg,
+    authInfo: {
+      userId: auth.currentUser?.uid,
+      email: auth.currentUser?.email,
+      emailVerified: auth.currentUser?.emailVerified,
+      isAnonymous: auth.currentUser?.isAnonymous,
+      tenantId: auth.currentUser?.tenantId,
+      providerInfo: auth.currentUser?.providerData?.map(provider => ({
+        providerId: provider.providerId,
+        email: provider.email,
+      })) || []
+    },
+    operationType,
+    path
+  };
+  console.error('Firestore Error: ', JSON.stringify(errInfo));
+  if (isQuota && typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('firestore_quota_exceeded', { detail: { message: errMsg } }));
+  }
+  throw new Error(JSON.stringify(errInfo));
+}
+
+function handleSnapshotError(error: unknown, context: string) {
+  const errMsg = error instanceof Error ? error.message : String(error);
+  const isQuota = /quota|RESOURCE_EXHAUSTED|Free daily read units/i.test(errMsg);
+  console.warn(`${context}:`, errMsg);
+  if (isQuota && typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('firestore_quota_exceeded', { detail: { message: errMsg } }));
+  }
+}
+
+interface ServiceItem {
+  id: string;
+  trade: string;
+  name: string;
+  description?: string;
+  location: string;
+  contact: string;
+  lat: number;
+  lng: number;
+  isOnline?: boolean;
+  manuallyOffline?: boolean;
+  rating: string;
+  ratingCount?: number;
+  ratingTotal?: number;
+  completedGigs?: number;
+  lastRating?: number;
+  lastReview?: string;
+  providerLogo?: string;
+  userId?: string;
+  createdAt?: string;
+}
+
+interface PostNotification {
+  id: string;
+  kind: 'service' | 'market';
+  refId: string;
+  title: string;
+  subtitle: string;
+  location: string;
+  image?: string;
+  createdAt: string;
+}
+
+function calculateDistanceMiles(lat1: number, lng1: number, lat2: number, lng2: number): number {
+  const R = 3958.8; // Earth radius in miles
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLng = toRad(lng2 - lng1);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  return R * c;
+}
+
+function getMarkerScaleForZoom(zoom: number): number {
+  if (!isFinite(zoom) || zoom >= 15) return 1;
+  return Math.max(0.32, Number((1 - (15 - zoom) * 0.11).toFixed(2)));
+}
+
+function formatRelativeNotifTime(iso?: string): string {
+  if (!iso) return 'Just now';
+  const ts = new Date(iso).getTime();
+  if (!isFinite(ts)) return 'Recent';
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 60) return 'Just now';
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
+  return `${Math.floor(diffSec / 86400)}d ago`;
+}
+
+interface MarketListing {
+  id: string;
+  type: 'referral' | 'market';
+  title: string;
+  category: string;
+  description: string;
+  priceOrReward?: string;
+  currencyCode?: string;
+  currencySymbol?: string;
+  location: string;
+  contact: string;
+  images?: string[];
+  lat?: number;
+  lng?: number;
+  providerName?: string;
+  providerLogo?: string;
+  userId?: string;
+  createdAt?: string;
+}
+
+interface MarketRequest {
+  id: string;
+  listingId: string;
+  listingTitle: string;
+  listingPrice?: string;
+  listingImage?: string;
+  listingLocation?: string;
+  ownerId: string;
+  ownerName?: string;
+  buyerId: string;
+  buyerName: string;
+  buyerEmail: string;
+  buyerContact?: string;
+  buyerLocation?: string;
+  buyerSelfieUrl?: string;
+  buyerIsVerified?: boolean;
+  requestType: 'viewing' | 'buy';
+  preferredTime?: string;
+  message?: string;
+  status: 'pending' | 'accepted' | 'rejected';
+  ownerReply?: string;
+  buyerNotified?: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface CurrencyConfig {
+  countryCode: string;
+  countryName: string;
+  code: string;
+  symbol: string;
+  name: string;
+  exampleAmount: string;
+}
+
+const COUNTRY_CURRENCY_MAP: Record<string, CurrencyConfig> = {
+  ZA: { countryCode: 'ZA', countryName: 'South Africa', code: 'ZAR', symbol: 'R', name: 'South African Rand', exampleAmount: '850' },
+  GB: { countryCode: 'GB', countryName: 'United Kingdom', code: 'GBP', symbol: '£', name: 'British Pound', exampleAmount: '95' },
+  US: { countryCode: 'US', countryName: 'United States', code: 'USD', symbol: '$', name: 'US Dollar', exampleAmount: '120' },
+  CA: { countryCode: 'CA', countryName: 'Canada', code: 'CAD', symbol: 'C$', name: 'Canadian Dollar', exampleAmount: '150' },
+  AU: { countryCode: 'AU', countryName: 'Australia', code: 'AUD', symbol: 'A$', name: 'Australian Dollar', exampleAmount: '180' },
+  NZ: { countryCode: 'NZ', countryName: 'New Zealand', code: 'NZD', symbol: 'NZ$', name: 'New Zealand Dollar', exampleAmount: '190' },
+  NG: { countryCode: 'NG', countryName: 'Nigeria', code: 'NGN', symbol: '₦', name: 'Nigerian Naira', exampleAmount: '25000' },
+  KE: { countryCode: 'KE', countryName: 'Kenya', code: 'KES', symbol: 'KSh', name: 'Kenyan Shilling', exampleAmount: '3500' },
+  GH: { countryCode: 'GH', countryName: 'Ghana', code: 'GHS', symbol: '₵', name: 'Ghanaian Cedi', exampleAmount: '450' },
+  BW: { countryCode: 'BW', countryName: 'Botswana', code: 'BWP', symbol: 'P', name: 'Botswana Pula', exampleAmount: '600' },
+  NA: { countryCode: 'NA', countryName: 'Namibia', code: 'NAD', symbol: 'N$', name: 'Namibian Dollar', exampleAmount: '850' },
+  ZW: { countryCode: 'ZW', countryName: 'Zimbabwe', code: 'USD', symbol: '$', name: 'US Dollar', exampleAmount: '120' },
+  ZM: { countryCode: 'ZM', countryName: 'Zambia', code: 'ZMW', symbol: 'ZK', name: 'Zambian Kwacha', exampleAmount: '950' },
+  TZ: { countryCode: 'TZ', countryName: 'Tanzania', code: 'TZS', symbol: 'TSh', name: 'Tanzanian Shilling', exampleAmount: '65000' },
+  UG: { countryCode: 'UG', countryName: 'Uganda', code: 'UGX', symbol: 'USh', name: 'Ugandan Shilling', exampleAmount: '95000' },
+  RW: { countryCode: 'RW', countryName: 'Rwanda', code: 'RWF', symbol: 'FRw', name: 'Rwandan Franc', exampleAmount: '35000' },
+  ET: { countryCode: 'ET', countryName: 'Ethiopia', code: 'ETB', symbol: 'Br', name: 'Ethiopian Birr', exampleAmount: '2800' },
+  EG: { countryCode: 'EG', countryName: 'Egypt', code: 'EGP', symbol: 'E£', name: 'Egyptian Pound', exampleAmount: '1500' },
+  MA: { countryCode: 'MA', countryName: 'Morocco', code: 'MAD', symbol: 'MAD', name: 'Moroccan Dirham', exampleAmount: '450' },
+  DZ: { countryCode: 'DZ', countryName: 'Algeria', code: 'DZD', symbol: 'DA', name: 'Algerian Dinar', exampleAmount: '4500' },
+  TN: { countryCode: 'TN', countryName: 'Tunisia', code: 'TND', symbol: 'DT', name: 'Tunisian Dinar', exampleAmount: '120' },
+  IN: { countryCode: 'IN', countryName: 'India', code: 'INR', symbol: '₹', name: 'Indian Rupee', exampleAmount: '2500' },
+  PK: { countryCode: 'PK', countryName: 'Pakistan', code: 'PKR', symbol: 'Rs', name: 'Pakistani Rupee', exampleAmount: '8500' },
+  BD: { countryCode: 'BD', countryName: 'Bangladesh', code: 'BDT', symbol: '৳', name: 'Bangladeshi Taka', exampleAmount: '3500' },
+  LK: { countryCode: 'LK', countryName: 'Sri Lanka', code: 'LKR', symbol: 'Rs', name: 'Sri Lankan Rupee', exampleAmount: '9500' },
+  PH: { countryCode: 'PH', countryName: 'Philippines', code: 'PHP', symbol: '₱', name: 'Philippine Peso', exampleAmount: '2500' },
+  ID: { countryCode: 'ID', countryName: 'Indonesia', code: 'IDR', symbol: 'Rp', name: 'Indonesian Rupiah', exampleAmount: '450000' },
+  MY: { countryCode: 'MY', countryName: 'Malaysia', code: 'MYR', symbol: 'RM', name: 'Malaysian Ringgit', exampleAmount: '220' },
+  SG: { countryCode: 'SG', countryName: 'Singapore', code: 'SGD', symbol: 'S$', name: 'Singapore Dollar', exampleAmount: '150' },
+  TH: { countryCode: 'TH', countryName: 'Thailand', code: 'THB', symbol: '฿', name: 'Thai Baht', exampleAmount: '1200' },
+  VN: { countryCode: 'VN', countryName: 'Vietnam', code: 'VND', symbol: '₫', name: 'Vietnamese Dong', exampleAmount: '750000' },
+  JP: { countryCode: 'JP', countryName: 'Japan', code: 'JPY', symbol: '¥', name: 'Japanese Yen', exampleAmount: '15000' },
+  CN: { countryCode: 'CN', countryName: 'China', code: 'CNY', symbol: '¥', name: 'Chinese Yuan', exampleAmount: '450' },
+  KR: { countryCode: 'KR', countryName: 'South Korea', code: 'KRW', symbol: '₩', name: 'South Korean Won', exampleAmount: '85000' },
+  HK: { countryCode: 'HK', countryName: 'Hong Kong', code: 'HKD', symbol: 'HK$', name: 'Hong Kong Dollar', exampleAmount: '480' },
+  TW: { countryCode: 'TW', countryName: 'Taiwan', code: 'TWD', symbol: 'NT$', name: 'New Taiwan Dollar', exampleAmount: '1800' },
+  AE: { countryCode: 'AE', countryName: 'United Arab Emirates', code: 'AED', symbol: 'AED', name: 'UAE Dirham', exampleAmount: '400' },
+  SA: { countryCode: 'SA', countryName: 'Saudi Arabia', code: 'SAR', symbol: 'SAR', name: 'Saudi Riyal', exampleAmount: '420' },
+  QA: { countryCode: 'QA', countryName: 'Qatar', code: 'QAR', symbol: 'QAR', name: 'Qatari Riyal', exampleAmount: '400' },
+  KW: { countryCode: 'KW', countryName: 'Kuwait', code: 'KWD', symbol: 'KD', name: 'Kuwaiti Dinar', exampleAmount: '35' },
+  IL: { countryCode: 'IL', countryName: 'Israel', code: 'ILS', symbol: '₪', name: 'Israeli Shekel', exampleAmount: '380' },
+  TR: { countryCode: 'TR', countryName: 'Turkey', code: 'TRY', symbol: '₺', name: 'Turkish Lira', exampleAmount: '1800' },
+  BR: { countryCode: 'BR', countryName: 'Brazil', code: 'BRL', symbol: 'R$', name: 'Brazilian Real', exampleAmount: '350' },
+  MX: { countryCode: 'MX', countryName: 'Mexico', code: 'MXN', symbol: 'MX$', name: 'Mexican Peso', exampleAmount: '1500' },
+  AR: { countryCode: 'AR', countryName: 'Argentina', code: 'ARS', symbol: 'AR$', name: 'Argentine Peso', exampleAmount: '45000' },
+  CO: { countryCode: 'CO', countryName: 'Colombia', code: 'COP', symbol: 'COL$', name: 'Colombian Peso', exampleAmount: '180000' },
+  CL: { countryCode: 'CL', countryName: 'Chile', code: 'CLP', symbol: 'CLP$', name: 'Chilean Peso', exampleAmount: '45000' },
+  PE: { countryCode: 'PE', countryName: 'Peru', code: 'PEN', symbol: 'S/', name: 'Peruvian Sol', exampleAmount: '250' },
+  CH: { countryCode: 'CH', countryName: 'Switzerland', code: 'CHF', symbol: 'CHF', name: 'Swiss Franc', exampleAmount: '110' },
+  NO: { countryCode: 'NO', countryName: 'Norway', code: 'NOK', symbol: 'kr', name: 'Norwegian Krone', exampleAmount: '950' },
+  SE: { countryCode: 'SE', countryName: 'Sweden', code: 'SEK', symbol: 'kr', name: 'Swedish Krona', exampleAmount: '950' },
+  DK: { countryCode: 'DK', countryName: 'Denmark', code: 'DKK', symbol: 'kr', name: 'Danish Krone', exampleAmount: '750' },
+  PL: { countryCode: 'PL', countryName: 'Poland', code: 'PLN', symbol: 'zł', name: 'Polish Zloty', exampleAmount: '380' },
+  CZ: { countryCode: 'CZ', countryName: 'Czechia', code: 'CZK', symbol: 'Kč', name: 'Czech Koruna', exampleAmount: '2200' },
+  HU: { countryCode: 'HU', countryName: 'Hungary', code: 'HUF', symbol: 'Ft', name: 'Hungarian Forint', exampleAmount: '32000' },
+  RO: { countryCode: 'RO', countryName: 'Romania', code: 'RON', symbol: 'lei', name: 'Romanian Leu', exampleAmount: '450' },
+  UA: { countryCode: 'UA', countryName: 'Ukraine', code: 'UAH', symbol: '₴', name: 'Ukrainian Hryvnia', exampleAmount: '2500' },
+  RU: { countryCode: 'RU', countryName: 'Russia', code: 'RUB', symbol: '₽', name: 'Russian Ruble', exampleAmount: '4500' },
+  DE: { countryCode: 'DE', countryName: 'Germany', code: 'EUR', symbol: '€', name: 'Euro', exampleAmount: '110' },
+  FR: { countryCode: 'FR', countryName: 'France', code: 'EUR', symbol: '€', name: 'Euro', exampleAmount: '110' },
+  ES: { countryCode: 'ES', countryName: 'Spain', code: 'EUR', symbol: '€', name: 'Euro', exampleAmount: '110' },
+  IT: { countryCode: 'IT', countryName: 'Italy', code: 'EUR', symbol: '€', name: 'Euro', exampleAmount: '110' },
+  NL: { countryCode: 'NL', countryName: 'Netherlands', code: 'EUR', symbol: '€', name: 'Euro', exampleAmount: '110' },
+  BE: { countryCode: 'BE', countryName: 'Belgium', code: 'EUR', symbol: '€', name: 'Euro', exampleAmount: '110' },
+  AT: { countryCode: 'AT', countryName: 'Austria', code: 'EUR', symbol: '€', name: 'Euro', exampleAmount: '110' },
+  PT: { countryCode: 'PT', countryName: 'Portugal', code: 'EUR', symbol: '€', name: 'Euro', exampleAmount: '110' },
+  IE: { countryCode: 'IE', countryName: 'Ireland', code: 'EUR', symbol: '€', name: 'Euro', exampleAmount: '110' },
+  FI: { countryCode: 'FI', countryName: 'Finland', code: 'EUR', symbol: '€', name: 'Euro', exampleAmount: '110' },
+  GR: { countryCode: 'GR', countryName: 'Greece', code: 'EUR', symbol: '€', name: 'Euro', exampleAmount: '110' },
+  HR: { countryCode: 'HR', countryName: 'Croatia', code: 'EUR', symbol: '€', name: 'Euro', exampleAmount: '110' },
+  SK: { countryCode: 'SK', countryName: 'Slovakia', code: 'EUR', symbol: '€', name: 'Euro', exampleAmount: '110' },
+  SI: { countryCode: 'SI', countryName: 'Slovenia', code: 'EUR', symbol: '€', name: 'Euro', exampleAmount: '110' }
+};
+
+const TIMEZONE_TO_COUNTRY: Record<string, string> = {
+  'Africa/Johannesburg': 'ZA',
+  'Europe/London': 'GB',
+  'Africa/Lagos': 'NG',
+  'Africa/Nairobi': 'KE',
+  'Africa/Accra': 'GH',
+  'Africa/Gaborone': 'BW',
+  'Africa/Windhoek': 'NA',
+  'Africa/Harare': 'ZW',
+  'Africa/Lusaka': 'ZM',
+  'Africa/Dar_es_Salaam': 'TZ',
+  'Africa/Kampala': 'UG',
+  'Africa/Kigali': 'RW',
+  'Africa/Addis_Ababa': 'ET',
+  'Africa/Cairo': 'EG',
+  'Africa/Casablanca': 'MA',
+  'America/New_York': 'US',
+  'America/Chicago': 'US',
+  'America/Denver': 'US',
+  'America/Los_Angeles': 'US',
+  'America/Phoenix': 'US',
+  'America/Toronto': 'CA',
+  'America/Vancouver': 'CA',
+  'Australia/Sydney': 'AU',
+  'Australia/Melbourne': 'AU',
+  'Australia/Perth': 'AU',
+  'Pacific/Auckland': 'NZ',
+  'Asia/Kolkata': 'IN',
+  'Asia/Calcutta': 'IN',
+  'Asia/Karachi': 'PK',
+  'Asia/Dhaka': 'BD',
+  'Asia/Manila': 'PH',
+  'Asia/Jakarta': 'ID',
+  'Asia/Kuala_Lumpur': 'MY',
+  'Asia/Singapore': 'SG',
+  'Asia/Bangkok': 'TH',
+  'Asia/Ho_Chi_Minh': 'VN',
+  'Asia/Tokyo': 'JP',
+  'Asia/Shanghai': 'CN',
+  'Asia/Seoul': 'KR',
+  'Asia/Hong_Kong': 'HK',
+  'Asia/Taipei': 'TW',
+  'Asia/Dubai': 'AE',
+  'Asia/Riyadh': 'SA',
+  'Asia/Qatar': 'QA',
+  'Asia/Jerusalem': 'IL',
+  'Europe/Istanbul': 'TR',
+  'America/Sao_Paulo': 'BR',
+  'America/Mexico_City': 'MX',
+  'America/Argentina/Buenos_Aires': 'AR',
+  'America/Bogota': 'CO',
+  'America/Santiago': 'CL',
+  'America/Lima': 'PE',
+  'Europe/Zurich': 'CH',
+  'Europe/Oslo': 'NO',
+  'Europe/Stockholm': 'SE',
+  'Europe/Copenhagen': 'DK',
+  'Europe/Warsaw': 'PL',
+  'Europe/Prague': 'CZ',
+  'Europe/Budapest': 'HU',
+  'Europe/Bucharest': 'RO',
+  'Europe/Kyiv': 'UA',
+  'Europe/Moscow': 'RU',
+  'Europe/Berlin': 'DE',
+  'Europe/Paris': 'FR',
+  'Europe/Madrid': 'ES',
+  'Europe/Rome': 'IT',
+  'Europe/Amsterdam': 'NL',
+  'Europe/Brussels': 'BE',
+  'Europe/Vienna': 'AT',
+  'Europe/Lisbon': 'PT',
+  'Europe/Dublin': 'IE',
+  'Europe/Helsinki': 'FI',
+  'Europe/Athens': 'GR'
+};
+
+function getCurrencyForCountryCode(countryCode?: string | null, fallbackCountryName?: string): CurrencyConfig {
+  const codeUpper = (countryCode || '').trim().toUpperCase();
+  if (codeUpper && COUNTRY_CURRENCY_MAP[codeUpper]) {
+    const base = COUNTRY_CURRENCY_MAP[codeUpper];
+    return fallbackCountryName ? { ...base, countryName: fallbackCountryName } : base;
+  }
+  const usDefault = COUNTRY_CURRENCY_MAP.US;
+  if (fallbackCountryName) {
+    return { ...usDefault, countryCode: codeUpper || 'US', countryName: fallbackCountryName };
+  }
+  return usDefault;
+}
+
+function detectInitialCountryCode(): string {
+  if (typeof window !== 'undefined') {
+    const saved = localStorage.getItem('osm_user_country_code');
+    if (saved && COUNTRY_CURRENCY_MAP[saved.toUpperCase()]) {
+      return saved.toUpperCase();
+    }
+    try {
+      const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+      if (tz && TIMEZONE_TO_COUNTRY[tz]) {
+        return TIMEZONE_TO_COUNTRY[tz];
+      }
+    } catch {}
+    try {
+      const langs = navigator.languages && navigator.languages.length > 0 ? navigator.languages : [navigator.language];
+      for (const lang of langs) {
+        if (!lang) continue;
+        const parts = lang.split(/[-_]/);
+        if (parts.length >= 2) {
+          const region = parts[parts.length - 1].toUpperCase();
+          if (COUNTRY_CURRENCY_MAP[region]) {
+            return region;
+          }
+        }
+      }
+    } catch {}
+  }
+  return 'US';
+}
+
+function extractCountryCodeFromLocationText(locationText?: string): string | null {
+  if (!locationText || !locationText.trim()) return null;
+  const lower = locationText.toLowerCase();
+  const entries = Object.values(COUNTRY_CURRENCY_MAP);
+  for (const entry of entries) {
+    if (lower.includes(entry.countryName.toLowerCase())) {
+      return entry.countryCode;
+    }
+  }
+  if (/\b(uk|england|scotland|wales|london|manchester|birmingham)\b/i.test(locationText)) return 'GB';
+  if (/\b(usa|united states|california|texas|new york|florida)\b/i.test(locationText)) return 'US';
+  if (/\b(south africa|johannesburg|cape town|durban|pretoria|gauteng|western cape|kwazulu)\b/i.test(locationText)) return 'ZA';
+  if (/\b(nigeria|lagos|abuja)\b/i.test(locationText)) return 'NG';
+  if (/\b(kenya|nairobi|mombasa)\b/i.test(locationText)) return 'KE';
+  if (/\b(ghana|accra|kumasi)\b/i.test(locationText)) return 'GH';
+  if (/\b(uae|dubai|abu dhabi)\b/i.test(locationText)) return 'AE';
+  return null;
+}
+
+function formatPriceWithCurrencySymbol(rawValue: string | undefined, currency: CurrencyConfig, itemCurrencyCode?: string): string {
+  const trimmed = (rawValue || '').trim();
+  if (!trimmed) return '';
+  const sep = currency.symbol.length > 1 && !currency.symbol.endsWith('$') ? ' ' : '';
+  if (/^[\d\s,.]+$/.test(trimmed)) {
+    return `${currency.symbol}${sep}${trimmed}`;
+  }
+  if (!itemCurrencyCode && /^\$\s*[\d,.]+/.test(trimmed)) {
+    return trimmed.replace(/^\$\s*/, `${currency.symbol}${sep}`);
+  }
+  return trimmed;
+}
+
+function normalizeSellingPriceForSave(rawValue: string, currency: CurrencyConfig): string {
+  const trimmed = rawValue.trim();
+  if (!trimmed) return '';
+  const sep = currency.symbol.length > 1 && !currency.symbol.endsWith('$') ? ' ' : '';
+  if (/^[\d\s,.]+$/.test(trimmed)) {
+    return `${currency.symbol}${sep}${trimmed}`;
+  }
+  return trimmed;
+}
+
+const SUBSCRIPTION_PROFIT_PER_REFERRAL_USD = 15;
+const CURRENCY_RATE_FROM_USD: Record<string, number> = {
+  USD: 1,
+  ZAR: 18,
+  GBP: 0.79,
+  EUR: 0.92,
+  CAD: 1.36,
+  AUD: 1.52,
+  NZD: 1.65,
+  NGN: 1550,
+  KES: 130,
+  GHS: 15,
+  BWP: 13.5,
+  NAD: 18,
+  ZMW: 26,
+  TZS: 2600,
+  UGX: 3700,
+  RWF: 1300,
+  ETB: 115,
+  EGP: 49,
+  MAD: 10,
+  DZD: 134,
+  TND: 3.1,
+  INR: 84,
+  PKR: 278,
+  BDT: 119,
+  LKR: 300,
+  PHP: 57,
+  IDR: 15600,
+  MYR: 4.4,
+  SGD: 1.34,
+  THB: 34,
+  VND: 25000,
+  JPY: 150,
+  CNY: 7.2,
+  KRW: 1360,
+  HKD: 7.8,
+  TWD: 32,
+  AED: 3.67,
+  SAR: 3.75,
+  QAR: 3.64,
+  KWD: 0.31,
+  ILS: 3.7,
+  TRY: 34,
+  BRL: 5.5,
+  MXN: 19,
+  ARS: 980,
+  COP: 4200,
+  CLP: 950,
+  PEN: 3.75,
+  CHF: 0.88,
+  NOK: 10.8,
+  SEK: 10.6,
+  DKK: 6.85,
+  PLN: 4.0,
+  CZK: 23.5,
+  HUF: 370,
+  RON: 4.6,
+  UAH: 41,
+  RUB: 95
+};
+
+function getSubscriptionProfitPerReferral(currency: CurrencyConfig): number {
+  const rate = CURRENCY_RATE_FROM_USD[currency.code] ?? 1;
+  const raw = SUBSCRIPTION_PROFIT_PER_REFERRAL_USD * rate;
+  if (raw >= 1000) return Math.round(raw / 50) * 50;
+  if (raw >= 100) return Math.round(raw / 5) * 5;
+  return Math.round(raw * 100) / 100;
+}
+
+function formatCurrencyBalance(amount: number, currency: CurrencyConfig): string {
+  const sep = currency.symbol.length > 1 && !currency.symbol.endsWith('$') ? ' ' : '';
+  const hasDecimals = Math.abs(amount % 1) > 0.001 || amount === 0;
+  const formattedNumber = amount.toLocaleString(undefined, {
+    minimumFractionDigits: hasDecimals && currency.code !== 'JPY' && currency.code !== 'KRW' && currency.code !== 'VND' ? 2 : 0,
+    maximumFractionDigits: currency.code === 'JPY' || currency.code === 'KRW' || currency.code === 'VND' ? 0 : 2
+  });
+  return `${currency.symbol}${sep}${formattedNumber}`;
+}
+
+type FeatureInfoKey = 'gigs' | 'seekers' | 'referrals' | 'market' | 'profile' | 'notifications' | 'settings';
+
+interface FeatureInfoDetails {
+  key: FeatureInfoKey;
+  badge: string;
+  title: string;
+  accentColor: string;
+  bgTint: string;
+  description: string;
+  highlights: string[];
+}
+
+const FEATURE_INFO_MAP: Record<FeatureInfoKey, FeatureInfoDetails> = {
+  gigs: {
+    key: 'gigs',
+    badge: 'Live Map',
+    title: 'GiGs Map & Live Navigation',
+    accentColor: '#2563eb',
+    bgTint: '#eff6ff',
+    description: 'Explore online service providers and Market items for sale around your current location or any searched city in real time.',
+    highlights: [
+      'Service and Market pins automatically space apart without overlapping and resize cleanly as you zoom.',
+      'Tap any green Market pin to preview its photo slideshow, view full-screen images, edit/delete your own listing, or request a viewing/purchase.',
+      'Search any location to inspect available services and items there, or start turn-by-turn live road navigation with ETA & voice alerts.'
+    ]
+  },
+  seekers: {
+    key: 'seekers',
+    badge: 'Services',
+    title: 'Seekers & Nearby Trades',
+    accentColor: '#2563eb',
+    bgTint: '#dbeafe',
+    description: 'Find verified, online trade professionals within your chosen miles distance and hire them straight to your location.',
+    highlights: [
+      'Filter nearby online services by your custom miles radius (2 to 500 miles) or search by trade, name, or location.',
+      'Open any provider profile to see ratings, completed gigs, and contact details, or hire them for live GPS tracking.',
+      'Add your own trade services and toggle them online or offline anytime.'
+    ]
+  },
+  referrals: {
+    key: 'referrals',
+    badge: 'Network & Profit',
+    title: 'Referrals & Subscription Profit',
+    accentColor: '#7c3aed',
+    bgTint: '#ede9fe',
+    description: 'Grow your trusted community network with your personal invite link, verify new members, and track your Subscription Total Profit balance.',
+    highlights: [
+      'Copy or share your personal referral invite link across WhatsApp, Facebook, X, LinkedIn, Telegram, or Email.',
+      'Inspect each joined referral’s face selfie and ID documents in full screen before approving, rejecting, or freezing their account.',
+      'Track your live Subscription Total Profit balance earned from your approved active referrals in your local currency.'
+    ]
+  },
+  market: {
+    key: 'market',
+    badge: 'Buy & Sell',
+    title: 'Market Items & Slideshows',
+    accentColor: '#059669',
+    bgTint: '#d1fae5',
+    description: 'Browse and post tools, materials, vehicles, electronics, and supplies for sale in a clean 2-column card layout.',
+    highlights: [
+      'Post items with up to 4 photos, local country currency pricing, and a pinned map location.',
+      'Click item photos to open full-screen zoomable slideshows or jump straight to the listing slideshow on the map.',
+      'Arrange viewings or request to buy items, and edit or delete your own listings anytime from Market or the Map.'
+    ]
+  },
+  profile: {
+    key: 'profile',
+    badge: 'Identity & Account',
+    title: 'Verified Profile & Services',
+    accentColor: '#0f172a',
+    bgTint: '#f1f5f9',
+    description: 'Manage your sign-in account, face selfie & ID verification, personal details, and your own posted trade services.',
+    highlights: [
+      'Complete identity verification with a live face selfie and ID document upload for trusted community access.',
+      'Update your location and contact details with automatic country currency detection.',
+      'Open Settings in the top corner to manage sound effects, notification filters, bell chime, and miles radius.'
+    ]
+  },
+  notifications: {
+    key: 'notifications',
+    badge: 'Live Alerts',
+    title: 'Notifications Bell & Feed',
+    accentColor: '#d97706',
+    bgTint: '#fef3c7',
+    description: 'Stay updated with glowing bell alerts and optional chimes whenever new services or market items are posted.',
+    highlights: [
+      'Tap any notification to jump directly to the service profile or item slideshow on the map.',
+      'Mark messages as read, remove individual alerts, or clear all notification messages at once.',
+      'Customize whether you receive service alerts, item alerts, and bell chime sound in Settings.'
+    ]
+  },
+  settings: {
+    key: 'settings',
+    badge: 'Preferences',
+    title: 'App Settings & Preferences',
+    accentColor: '#2563eb',
+    bgTint: '#eff6ff',
+    description: 'Control app audio, notification filters, nearby miles search radius, and your active country currency.',
+    highlights: [
+      'Turn button click sounds, post notifications, or the notification bell chime on or off anytime.',
+      'Choose which post types appear in your bell feed (Latest Services and/or Latest Items).',
+      'Set your preferred nearby miles radius and local currency used across Market prices and Referral profits.'
+    ]
+  }
+};
+
+const MARKET_ITEM_CATEGORIES = [
+  'Tools & Equipment',
+  'Building Materials',
+  'Vehicles & Trailers',
+  'Home & Garden',
+  'Electronics & Appliances',
+  'Safety Gear & Supplies',
+  'Other Market Item'
+];
+
+interface HireRequest {
+  id: string;
+  serviceId: string;
+  serviceName: string;
+  serviceTrade?: string;
+  serviceProviderId: string;
+  serviceProviderLogo?: string;
+  clientId: string;
+  clientName: string;
+  clientEmail: string;
+  clientSelfieUrl?: string;
+  clientLat: number;
+  clientLng: number;
+  destination: string;
+  serviceLat: number;
+  serviceLng: number;
+  status: 'pending' | 'accepted' | 'declined' | 'in_progress' | 'completed' | 'cancelled';
+  cancelReason?: string;
+  cancelledBy?: 'user' | 'service';
+  cancelNotified?: boolean;
+  serviceNotified?: boolean;
+  rating?: number;
+  ratingComment?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+const CLIENT_CANCEL_SUGGESTIONS = [
+  'Found alternative assistance',
+  'Emergency / Plans changed',
+  'Service taking too long to arrive',
+  'Accidentally requested service',
+  'Incorrect location or address provided'
+];
+
+const SERVICE_CANCEL_SUGGESTIONS = [
+  'Vehicle breakdown / Severe traffic',
+  'Tools or equipment unavailable',
+  'Emergency callout conflict',
+  'Cannot reach client destination',
+  'Severe weather / Safety concerns'
+];
+
+interface ReferralIdDocument {
+  name: string;
+  fileType: string;
+  dataUrl: string;
+}
+
+interface ReferralJoin {
+  id: string;
+  referrerId: string;
+  referrerName?: string;
+  referredUserId: string;
+  referredName?: string;
+  referredEmail: string;
+  referredLocation?: string;
+  referredContact?: string;
+  selfieUrl: string;
+  idDocuments: ReferralIdDocument[];
+  status: 'pending' | 'approved' | 'rejected' | 'frozen';
+  rejectionReason?: string;
+  frozenReason?: string;
+  reviewedAt?: string;
+  createdAt: string;
+}
+
+const REFERRAL_REJECT_SUGGESTIONS = [
+  'Face selfie is blurry or unclear',
+  'Face selfie does not match ID document photo',
+  'ID document is blurry or unreadable',
+  'ID document is expired or invalid',
+  'Incomplete or cropped ID document',
+  'Duplicate or unauthorized account'
+];
+
+const REFERRAL_FREEZE_SUGGESTIONS = [
+  'Temporary security review requested',
+  'Suspicious activity detected on account',
+  'Pending re-verification of ID documents',
+  'Policy violation under investigation'
+];
+
+function extractReferrerId(rawInput: string): string {
+  const trimmed = rawInput.trim();
+  if (!trimmed) return '';
+  try {
+    if (trimmed.includes('://') || trimmed.includes('?ref=')) {
+      const parsed = new URL(trimmed.startsWith('http') ? trimmed : `https://example.com/${trimmed.replace(/^\?/, '?')}`);
+      const refParam = parsed.searchParams.get('ref')?.trim() || '';
+      return /^[a-zA-Z0-9_-]{1,128}$/.test(refParam) ? refParam : '';
+    }
+  } catch {
+    // Fallback to raw ID check below
+  }
+  return /^[a-zA-Z0-9_-]{1,128}$/.test(trimmed) ? trimmed : '';
+}
+
+function compressImageDataUrl(dataUrl: string, maxDim = 900, quality = 0.76): Promise<string> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      let { width, height } = img;
+      if (width > maxDim || height > maxDim) {
+        if (width >= height) {
+          height = Math.round((height * maxDim) / width);
+          width = maxDim;
+        } else {
+          width = Math.round((width * maxDim) / height);
+          height = maxDim;
+        }
+      }
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, width);
+      canvas.height = Math.max(1, height);
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        resolve(canvas.toDataURL('image/jpeg', quality));
+      } else {
+        resolve(dataUrl);
+      }
+    };
+    img.onerror = () => resolve(dataUrl);
+    img.src = dataUrl;
+  });
+}
+
+interface UserProfile {
+  email: string;
+  name: string;
+  surname: string;
+  location: string;
+  contact: string;
+  selfieUrl: string | null;
+  idDocumentUploaded: boolean;
+  isVerified: boolean;
+  isLocked: boolean;
+  referredBy?: string;
+  countryCode?: string;
+  countryName?: string;
+  currencyCode?: string;
+  notificationsEnabled?: boolean;
+  notifyServicesEnabled?: boolean;
+  notifyItemsEnabled?: boolean;
+  notificationSoundEnabled?: boolean;
+  nearbyMilesRadius?: number;
+}
+
+interface BankTransferDetails {
+  accountHolderName: string;
+  bankName: string;
+  accountNumber: string;
+  accountType?: string;
+  routingOrBranchCode?: string;
+  swiftOrIban?: string;
+  countryCode?: string;
+  currencyCode?: string;
+  payoutNote?: string;
+  updatedAt: string;
+}
+
+const WORK_TRADES = [
+  'Appliance Repair',
+  'Auto Mechanic',
+  'Babysitting',
+  'Bartender',
+  'Carpentry',
+  'Catering',
+  'Chef',
+  'Cleaning',
+  'Construction',
+  'Delivery',
+  'DJ & Music',
+  'Dog Walking',
+  'Driving',
+  'Electrical',
+  'Event Setup',
+  'Gardening',
+  'General Laborer',
+  'Hair & Beauty',
+  'Handyman',
+  'House Sitting',
+  'HVAC Repair',
+  'IT Support',
+  'Landscaping',
+  'Laundry & Ironing',
+  'Locksmith',
+  'Massage Therapy',
+  'Movers',
+  'Nanny',
+  'Painting',
+  'Personal Trainer',
+  'Pest Control',
+  'Pet Grooming',
+  'Photography',
+  'Plumbing',
+  'Pool Cleaning',
+  'Roofing',
+  'Security',
+  'Snow Removal',
+  'Tailoring',
+  'Tutor',
+  'Watering',
+  'Welding',
+  'Window Washing'
+];
+
+export default function App() {
+  const mapContainerRef = useRef<HTMLDivElement>(null);
+  const mapInstanceRef = useRef<L.Map | null>(null);
+  const markerRef = useRef<L.Marker | null>(null);
+  const accuracyCircleRef = useRef<L.Circle | null>(null);
+  const tileLayerRef = useRef<L.TileLayer | null>(null);
+  const serviceMarkersRef = useRef<{ [key: string]: L.Marker }>({});
+  const marketMarkersRef = useRef<{ [key: string]: L.Marker }>({});
+  const searchAreaMarkerRef = useRef<L.Marker | null>(null);
+  const pendingMapFocusRef = useRef<[number, number] | null>(null);
+  const updateAllMapMarkersRef = useRef<() => void>(() => {});
+
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+
+  const [activeTab, setActiveTab] = useState<'seekers' | 'referrals' | 'gigs' | 'market' | 'profile'>('gigs');
+  const [showLaunchSplash, setShowLaunchSplash] = useState(true);
+  const [splashFadingOut, setSplashFadingOut] = useState(false);
+  const [splashWallpaperError, setSplashWallpaperError] = useState(false);
+  const [showTrustBoard, setShowTrustBoard] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [isSearching, setIsSearching] = useState(false);
+
+  useEffect(() => {
+    const fadeTimer = setTimeout(() => {
+      setSplashFadingOut(true);
+    }, 4550);
+    const hideTimer = setTimeout(() => {
+      setShowLaunchSplash(false);
+      setShowTrustBoard(true);
+      if (mapInstanceRef.current) {
+        try {
+          mapInstanceRef.current.invalidateSize();
+        } catch {}
+      }
+    }, 5000);
+    return () => {
+      clearTimeout(fadeTimer);
+      clearTimeout(hideTimer);
+    };
+  }, []);
+  
+  const [seekersQuery, setSeekersQuery] = useState('');
+  const [isSearchingSeekers, setIsSearchingSeekers] = useState(false);
+  
+  const [services, setServices] = useState<ServiceItem[]>([]);
+
+  // Referrals & Market State
+  const [marketListings, setMarketListings] = useState<MarketListing[]>([]);
+  const [referralsQuery, setReferralsQuery] = useState('');
+  const [isSearchingReferrals, setIsSearchingReferrals] = useState(false);
+  const [marketQuery, setMarketQuery] = useState('');
+  const [isSearchingMarket, setIsSearchingMarket] = useState(false);
+  const [marketModalOpen, setMarketModalOpen] = useState(false);
+  const [editingMarketListing, setEditingMarketListing] = useState<MarketListing | null>(null);
+  const [marketListingToDelete, setMarketListingToDelete] = useState<MarketListing | null>(null);
+  const [isDeletingMarketListing, setIsDeletingMarketListing] = useState(false);
+  const [selectedMarketListing, setSelectedMarketListing] = useState<MarketListing | null>(null);
+  const [marketTitle, setMarketTitle] = useState('');
+  const [marketCategory, setMarketCategory] = useState('Tools & Equipment');
+  const [marketPriceOrReward, setMarketPriceOrReward] = useState('');
+  const [marketDescription, setMarketDescription] = useState('');
+  const [marketLocation, setMarketLocation] = useState('');
+  const [marketContact, setMarketContact] = useState('');
+  const [marketImages, setMarketImages] = useState<string[]>([]);
+  const [marketLat, setMarketLat] = useState<number | null>(null);
+  const [marketLng, setMarketLng] = useState<number | null>(null);
+  const [marketLocationSuggestions, setMarketLocationSuggestions] = useState<any[]>([]);
+  const [isAutoDetectingMarketLoc, setIsAutoDetectingMarketLoc] = useState(false);
+  const [isSavingMarket, setIsSavingMarket] = useState(false);
+  const [marketCongratModalOpen, setMarketCongratModalOpen] = useState(false);
+  const [marketCongratData, setMarketCongratData] = useState<MarketListing | null>(null);
+
+  // Market Slideshow & Viewing / Buy Request States
+  const [boardSlideIndex, setBoardSlideIndex] = useState(0);
+  const [focusedMapMarketItem, setFocusedMapMarketItem] = useState<MarketListing | null>(null);
+  const [mapSlideIndex, setMapSlideIndex] = useState(0);
+  const [incomingMarketRequests, setIncomingMarketRequests] = useState<MarketRequest[]>([]);
+  const [sentMarketRequests, setSentMarketRequests] = useState<MarketRequest[]>([]);
+  const [activeOwnerMarketPopup, setActiveOwnerMarketPopup] = useState<MarketRequest | null>(null);
+  const [ownerPopupReplyInput, setOwnerPopupReplyInput] = useState('');
+  const [isRespondingMarketRequest, setIsRespondingMarketRequest] = useState(false);
+  const [activeBuyerMarketAlert, setActiveBuyerMarketAlert] = useState<MarketRequest | null>(null);
+  const [marketRequestsDrawerOpen, setMarketRequestsDrawerOpen] = useState(false);
+  const [marketRequestModal, setMarketRequestModal] = useState<{ item: MarketListing; mode: 'viewing' | 'buy' } | null>(null);
+  const [marketReqPreferredTime, setMarketReqPreferredTime] = useState('');
+  const [marketReqMessage, setMarketReqMessage] = useState('');
+  const [isSendingMarketRequest, setIsSendingMarketRequest] = useState(false);
+  const [viewingBuyerProfile, setViewingBuyerProfile] = useState<{
+    buyerId: string;
+    name: string;
+    surname?: string;
+    email: string;
+    contact?: string;
+    location?: string;
+    selfieUrl?: string | null;
+    isVerified?: boolean;
+    countryName?: string;
+    currencyCode?: string;
+  } | null>(null);
+  const [isLoadingBuyerProfile, setIsLoadingBuyerProfile] = useState(false);
+  const dismissedOwnerMarketPopupIdsRef = useRef<Set<string>>(new Set());
+  const ackedBuyerMarketAlertIdsRef = useRef<Set<string>>(new Set());
+  const alertedOwnerMarketReqIdsRef = useRef<Set<string>>(new Set());
+
+  // User Session & Verification Profile State
+  const [userProfile, setUserProfile] = useState<UserProfile>({
+    email: '',
+    name: '',
+    surname: '',
+    location: '',
+    contact: '',
+    selfieUrl: null,
+    idDocumentUploaded: false,
+    isVerified: false,
+    isLocked: false
+  });
+
+  // Auth / Verification flow steps: 'signin' | 'verify_selfie' | 'verify_id' | 'verified_profile'
+  const [authStep, setAuthStep] = useState<'signin' | 'verify_selfie' | 'verify_id' | 'verified_profile'>('signin');
+  const [currentUid, setCurrentUid] = useState<string | null>(null);
+
+  const [emailInput, setEmailInput] = useState('');
+  const [passwordInput, setPasswordInput] = useState('');
+  const [cameraActive, setCameraActive] = useState(false);
+  const [cameraError, setCameraError] = useState(false);
+  const [tempSelfie, setTempSelfie] = useState<string | null>(null);
+  const [idFileName, setIdFileName] = useState('');
+  const [uploadedIdDocs, setUploadedIdDocs] = useState<ReferralIdDocument[]>([]);
+  const [authMode, setAuthMode] = useState<'signin' | 'register'>('signin');
+
+  // Referral invite link & joined referral review state
+  const [invitedByUid, setInvitedByUid] = useState<string>(() => {
+    if (typeof window !== 'undefined') {
+      const urlRef = new URLSearchParams(window.location.search).get('ref');
+      const extracted = extractReferrerId(urlRef || '');
+      if (extracted) {
+        localStorage.setItem('osm_pending_referrer_uid', extracted);
+        return extracted;
+      }
+      return localStorage.getItem('osm_pending_referrer_uid') || '';
+    }
+    return '';
+  });
+  const [manualReferralInput, setManualReferralInput] = useState<string>(() => {
+    if (typeof window !== 'undefined') {
+      const urlRef = new URLSearchParams(window.location.search).get('ref');
+      const extracted = extractReferrerId(urlRef || '');
+      return extracted || localStorage.getItem('osm_pending_referrer_uid') || '';
+    }
+    return '';
+  });
+  const [joinedReferrals, setJoinedReferrals] = useState<ReferralJoin[]>([]);
+  const [myReferralRecord, setMyReferralRecord] = useState<ReferralJoin | null>(null);
+  const [referralStatusFilter, setReferralStatusFilter] = useState<'all' | 'pending' | 'approved' | 'rejected' | 'frozen'>('all');
+  const [copiedInviteLink, setCopiedInviteLink] = useState(false);
+  const [customSubMonthlyFee, setCustomSubMonthlyFee] = useState<number>(() => {
+    const saved = localStorage.getItem('osm_custom_sub_fee');
+    return saved ? parseFloat(saved) : 0;
+  });
+  const [subscriptionFeeModalOpen, setSubscriptionFeeModalOpen] = useState(false);
+  const [tempFeeInput, setTempFeeInput] = useState('');
+  const [referralLinkHidden, setReferralLinkHidden] = useState<boolean>(() => localStorage.getItem('osm_ref_link_hidden') === 'true');
+  const [referralsMenuOpen, setReferralsMenuOpen] = useState(false);
+  const [referralsPhoneSubView, setReferralsPhoneSubView] = useState<'grid' | 'invite' | 'profit' | 'bank' | 'standing' | 'safety'>('grid');
+  const [savedBankDetails, setSavedBankDetails] = useState<BankTransferDetails | null>(null);
+  const [isLoadingBankDetails, setIsLoadingBankDetails] = useState(false);
+  const [isSavingBankDetails, setIsSavingBankDetails] = useState(false);
+  const [isEditingBankDetails, setIsEditingBankDetails] = useState(false);
+  const [showFullBankAccountNumber, setShowFullBankAccountNumber] = useState(false);
+  const [bankDetailsFeedback, setBankDetailsFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [bankHolderName, setBankHolderName] = useState('');
+  const [bankNameInput, setBankNameInput] = useState('');
+  const [bankAccountNumber, setBankAccountNumber] = useState('');
+  const [bankAccountType, setBankAccountType] = useState('Checking');
+  const [bankRoutingCode, setBankRoutingCode] = useState('');
+  const [bankSwiftIban, setBankSwiftIban] = useState('');
+  const [bankPayoutNote, setBankPayoutNote] = useState('');
+
+  const handleDownloadFile = (dataUrl: string, fileName: string) => {
+    try {
+      const a = document.createElement('a');
+      a.href = dataUrl;
+      a.download = fileName;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+    } catch {
+      alert('Unable to download file.');
+    }
+  };
+
+  const getSubscriptionCountdown = (createdAt?: string) => {
+    const start = createdAt ? new Date(createdAt).getTime() : Date.now() - 86400000;
+    const expiry = start + (30 * 24 * 60 * 60 * 1000);
+    const diff = expiry - Date.now();
+    if (diff <= 0) return 'Renewal Due / Active';
+    const days = Math.floor(diff / (1000 * 60 * 60 * 24));
+    const hours = Math.floor((diff % (1000 * 60 * 60 * 24)) / (1000 * 60 * 60));
+    const mins = Math.floor((diff % (1000 * 60 * 60)) / (1000 * 60));
+    return `${days}d ${hours}h ${mins}m remaining`;
+  };
+  const [selectedReferralReview, setSelectedReferralReview] = useState<ReferralJoin | null>(null);
+  const [focusedAttachment, setFocusedAttachment] = useState<{ label: string; fileType: string; dataUrl: string } | null>(null);
+  const [attachmentZoom, setAttachmentZoom] = useState(1);
+  const [rejectReasonMode, setRejectReasonMode] = useState(false);
+  const [referralRejectReason, setReferralRejectReason] = useState('');
+  const [freezeReasonMode, setFreezeReasonMode] = useState(false);
+  const [referralFreezeReason, setReferralFreezeReason] = useState('');
+  const [isSubmittingReferralDecision, setIsSubmittingReferralDecision] = useState(false);
+  const [referralApprovedCongratModalOpen, setReferralApprovedCongratModalOpen] = useState(false);
+  const [referralApprovedCongratData, setReferralApprovedCongratData] = useState<ReferralJoin | null>(null);
+  const shownApprovalSignatureRef = useRef<string | null>(null);
+
+  const playCelebrationChime = () => {
+    if (!soundEnabledRef.current) return;
+    try {
+      const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+      if (!AudioCtx) return;
+      const ctx = new AudioCtx();
+      const notes = [523.25, 659.25, 783.99, 1046.5];
+      notes.forEach((freq, idx) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        const startAt = ctx.currentTime + idx * 0.08;
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(freq, startAt);
+        gain.gain.setValueAtTime(0.11, startAt);
+        gain.gain.exponentialRampToValueAtTime(0.001, startAt + 0.22);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(startAt);
+        osc.stop(startAt + 0.23);
+      });
+    } catch {
+      // Ignore audio autoplay errors
+    }
+  };
+
+  const dismissReferralApprovedCongrat = (openProfileTab = false) => {
+    if (currentUid && referralApprovedCongratData) {
+      const sig = referralApprovedCongratData.reviewedAt || referralApprovedCongratData.createdAt || 'approved';
+      try {
+        localStorage.setItem(`osm_referral_approved_ack_${currentUid}`, sig);
+      } catch {}
+    }
+    setReferralApprovedCongratModalOpen(false);
+    setReferralApprovedCongratData(null);
+    if (openProfileTab) {
+      setActiveTab('profile');
+    }
+  };
+  const [settingsModalOpen, setSettingsModalOpen] = useState(false);
+  const [userCountryCode, setUserCountryCode] = useState<string>(() => detectInitialCountryCode());
+  const [detectedCountryName, setDetectedCountryName] = useState<string>(() => localStorage.getItem('osm_user_country_name') || '');
+  const [isDetectingCountry, setIsDetectingCountry] = useState(false);
+  const hasReverseGeocodedGpsRef = useRef(false);
+  const activeCurrency = getCurrencyForCountryCode(userCountryCode, detectedCountryName);
+
+  const applyDetectedCountry = async (countryCodeRaw: string, countryNameRaw?: string, isManualSelection = false) => {
+    const codeUpper = (countryCodeRaw || '').trim().toUpperCase();
+    if (!codeUpper) return;
+    const mapped = getCurrencyForCountryCode(codeUpper, countryNameRaw);
+    setUserCountryCode(mapped.countryCode);
+    setDetectedCountryName(mapped.countryName);
+    try {
+      localStorage.setItem('osm_user_country_code', mapped.countryCode);
+      localStorage.setItem('osm_user_country_name', mapped.countryName);
+      if (isManualSelection) {
+        localStorage.setItem('osm_currency_manual', 'true');
+      }
+    } catch {}
+    setUserProfile(prev => ({
+      ...prev,
+      countryCode: mapped.countryCode,
+      countryName: mapped.countryName,
+      currencyCode: mapped.code
+    }));
+    if (auth.currentUser) {
+      try {
+        await setDoc(doc(db, 'users', auth.currentUser.uid), {
+          countryCode: mapped.countryCode,
+          countryName: mapped.countryName,
+          currencyCode: mapped.code
+        }, { merge: true });
+      } catch (err) {
+        console.warn('Could not sync country currency to profile:', err);
+      }
+    }
+  };
+
+  const handleAutoDetectCountryCurrency = () => {
+    if (!navigator.geolocation) {
+      alert('Geolocation is not supported by your browser.');
+      return;
+    }
+    setIsDetectingCountry(true);
+    try {
+      localStorage.removeItem('osm_currency_manual');
+    } catch {}
+    navigator.geolocation.getCurrentPosition(
+      async (pos) => {
+        const { latitude, longitude } = pos.coords;
+        try {
+          const res = await fetch(`https://nominatim.openstreetmap.org/reverse?format=json&lat=${latitude}&lon=${longitude}&addressdetails=1`);
+          const data = await res.json();
+          const cCode = data?.address?.country_code;
+          const cName = data?.address?.country;
+          if (cCode) {
+            await applyDetectedCountry(cCode, cName, false);
+          } else {
+            alert('Could not determine your country from GPS coordinates.');
+          }
+        } catch {
+          alert('Failed to detect country currency. Please select manually.');
+        } finally {
+          setIsDetectingCountry(false);
+        }
+      },
+      () => {
+        alert('Unable to access your GPS location. You can select your country manually below.');
+        setIsDetectingCountry(false);
+      },
+      { enableHighAccuracy: true, timeout: 10000 }
+    );
+  };
+
+  const [soundEnabled, setSoundEnabled] = useState<boolean>(() => {
+    const saved = localStorage.getItem('osm_locator_sound_enabled');
+    return saved !== null ? saved === 'true' : true;
+  });
+
+  // Notifications & Nearby Miles Preferences
+  const [notificationsEnabled, setNotificationsEnabled] = useState<boolean>(() => {
+    const saved = localStorage.getItem('osm_notifications_enabled');
+    return saved !== null ? saved === 'true' : true;
+  });
+  const [notifyServicesEnabled, setNotifyServicesEnabled] = useState<boolean>(() => {
+    const saved = localStorage.getItem('osm_notify_services');
+    return saved !== null ? saved === 'true' : true;
+  });
+  const [notifyItemsEnabled, setNotifyItemsEnabled] = useState<boolean>(() => {
+    const saved = localStorage.getItem('osm_notify_items');
+    return saved !== null ? saved === 'true' : true;
+  });
+  const [notificationSoundEnabled, setNotificationSoundEnabled] = useState<boolean>(() => {
+    const saved = localStorage.getItem('osm_notification_sound_enabled');
+    return saved !== null ? saved === 'true' : true;
+  });
+  const [nearbyMilesRadius, setNearbyMilesRadius] = useState<number>(() => {
+    const saved = parseFloat(localStorage.getItem('osm_nearby_miles') || '');
+    return isFinite(saved) && saved > 0 ? saved : 10;
+  });
+  const [customMilesInput, setCustomMilesInput] = useState<string>(() => {
+    const saved = parseFloat(localStorage.getItem('osm_nearby_miles') || '');
+    return isFinite(saved) && saved > 0 ? String(saved) : '10';
+  });
+  const [notificationsModalOpen, setNotificationsModalOpen] = useState(false);
+  const [postNotifications, setPostNotifications] = useState<PostNotification[]>([]);
+  const [readNotifIds, setReadNotifIds] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem('osm_read_notif_ids');
+      return raw ? JSON.parse(raw) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [clearedNotifIds, setClearedNotifIds] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem('osm_cleared_notif_ids');
+      return raw ? JSON.parse(raw) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [bellRinging, setBellRinging] = useState(false);
+
+  // Full-Screen Item Photo Viewer & Feature Info Modal States
+  const [fullScreenItemViewer, setFullScreenItemViewer] = useState<{
+    images: string[];
+    index: number;
+    title: string;
+    price?: string;
+  } | null>(null);
+  const [fullScreenItemZoom, setFullScreenItemZoom] = useState<number>(1);
+  const [activeFeatureInfo, setActiveFeatureInfo] = useState<FeatureInfoKey | null>(null);
+
+  // Location Search Prompt & Area Filter States
+  const [searchedLocationPrompt, setSearchedLocationPrompt] = useState<{
+    lat: number;
+    lng: number;
+    shortName: string;
+    fullName: string;
+  } | null>(null);
+  const [searchedAreaFilter, setSearchedAreaFilter] = useState<{
+    lat: number;
+    lng: number;
+    shortName: string;
+    fullName: string;
+  } | null>(null);
+  const [searchedLocationResultsOpen, setSearchedLocationResultsOpen] = useState(false);
+  const [searchedResultsTab, setSearchedResultsTab] = useState<'all' | 'services' | 'market'>('all');
+
+  const playClickSound = () => {
+    if (!soundEnabled) return;
+    try {
+      const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+      if (!AudioCtx) return;
+      const ctx = new AudioCtx();
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(750, ctx.currentTime);
+      osc.frequency.exponentialRampToValueAtTime(1150, ctx.currentTime + 0.05);
+      gain.gain.setValueAtTime(0.12, ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.06);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start();
+      osc.stop(ctx.currentTime + 0.06);
+    } catch {
+      // Audio autoplay restrictions fallback
+    }
+  };
+
+  const soundEnabledRef = useRef<boolean>(soundEnabled);
+  useEffect(() => {
+    soundEnabledRef.current = soundEnabled;
+  }, [soundEnabled]);
+
+  const notificationsEnabledRef = useRef<boolean>(notificationsEnabled);
+  const notifyServicesEnabledRef = useRef<boolean>(notifyServicesEnabled);
+  const notifyItemsEnabledRef = useRef<boolean>(notifyItemsEnabled);
+  const notificationSoundEnabledRef = useRef<boolean>(notificationSoundEnabled);
+  const servicesSnapInitRef = useRef<boolean>(false);
+  const knownServiceIdsRef = useRef<Set<string>>(new Set());
+  const marketSnapInitRef = useRef<boolean>(false);
+  const knownMarketIdsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    notificationsEnabledRef.current = notificationsEnabled;
+    notifyServicesEnabledRef.current = notifyServicesEnabled;
+    notifyItemsEnabledRef.current = notifyItemsEnabled;
+    notificationSoundEnabledRef.current = notificationSoundEnabled;
+  }, [notificationsEnabled, notifyServicesEnabled, notifyItemsEnabled, notificationSoundEnabled]);
+
+  const playNotificationBellSound = () => {
+    if (!notificationSoundEnabledRef.current || !soundEnabledRef.current) return;
+    try {
+      const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+      if (!AudioCtx) return;
+      const ctx = new AudioCtx();
+      [0, 0.16].forEach((delay, idx) => {
+        const baseFreq = idx === 0 ? 1174.66 : 1567.98;
+        [1, 2].forEach((harmonic) => {
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          osc.type = harmonic === 1 ? 'sine' : 'triangle';
+          osc.frequency.setValueAtTime(baseFreq * harmonic, ctx.currentTime + delay);
+          gain.gain.setValueAtTime(harmonic === 1 ? 0.16 : 0.05, ctx.currentTime + delay);
+          gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + delay + 0.42);
+          osc.connect(gain);
+          gain.connect(ctx.destination);
+          osc.start(ctx.currentTime + delay);
+          osc.stop(ctx.currentTime + delay + 0.44);
+        });
+      });
+    } catch {
+      // Audio autoplay restrictions fallback
+    }
+  };
+
+  const syncPrefToFirestore = async (patch: Partial<UserProfile>) => {
+    setUserProfile(prev => ({ ...prev, ...patch }));
+    if (auth.currentUser) {
+      try {
+        await setDoc(doc(db, 'users', auth.currentUser.uid), patch, { merge: true });
+      } catch (err) {
+        console.warn('Could not sync preference to profile:', err);
+      }
+    }
+  };
+
+  const handleToggleNotifications = (nextVal: boolean) => {
+    setNotificationsEnabled(nextVal);
+    try {
+      localStorage.setItem('osm_notifications_enabled', String(nextVal));
+    } catch {}
+    syncPrefToFirestore({ notificationsEnabled: nextVal });
+  };
+
+  const handleToggleNotifyServices = (nextVal: boolean) => {
+    setNotifyServicesEnabled(nextVal);
+    try {
+      localStorage.setItem('osm_notify_services', String(nextVal));
+    } catch {}
+    syncPrefToFirestore({ notifyServicesEnabled: nextVal });
+  };
+
+  const handleToggleNotifyItems = (nextVal: boolean) => {
+    setNotifyItemsEnabled(nextVal);
+    try {
+      localStorage.setItem('osm_notify_items', String(nextVal));
+    } catch {}
+    syncPrefToFirestore({ notifyItemsEnabled: nextVal });
+  };
+
+  const handleToggleNotificationSound = () => {
+    const nextVal = !notificationSoundEnabled;
+    setNotificationSoundEnabled(nextVal);
+    notificationSoundEnabledRef.current = nextVal;
+    try {
+      localStorage.setItem('osm_notification_sound_enabled', String(nextVal));
+    } catch {}
+    syncPrefToFirestore({ notificationSoundEnabled: nextVal });
+    if (nextVal) {
+      setTimeout(() => {
+        playNotificationBellSound();
+      }, 30);
+    }
+  };
+
+  const handleChangeNearbyMiles = (nextMilesRaw: number) => {
+    const clamped = Math.max(0.5, Math.min(500, Math.round(nextMilesRaw * 10) / 10));
+    setNearbyMilesRadius(clamped);
+    setCustomMilesInput(String(clamped));
+    try {
+      localStorage.setItem('osm_nearby_miles', String(clamped));
+    } catch {}
+    syncPrefToFirestore({ nearbyMilesRadius: clamped });
+  };
+
+  const markNotifAsRead = (notifId: string) => {
+    setReadNotifIds(prev => {
+      if (prev.includes(notifId)) return prev;
+      const next = [notifId, ...prev].slice(0, 120);
+      try {
+        localStorage.setItem('osm_read_notif_ids', JSON.stringify(next));
+      } catch {}
+      return next;
+    });
+  };
+
+  const markAllNotifsRead = () => {
+    const allIds = postNotifications.map(n => n.id);
+    setReadNotifIds(prev => {
+      const merged = Array.from(new Set([...allIds, ...prev])).slice(0, 150);
+      try {
+        localStorage.setItem('osm_read_notif_ids', JSON.stringify(merged));
+        localStorage.setItem('osm_notif_last_seen_at', new Date().toISOString());
+      } catch {}
+      return merged;
+    });
+    setBellRinging(false);
+  };
+
+  const clearSingleNotification = (notifId: string) => {
+    setClearedNotifIds(prev => {
+      if (prev.includes(notifId)) return prev;
+      const next = [notifId, ...prev].slice(0, 200);
+      try {
+        localStorage.setItem('osm_cleared_notif_ids', JSON.stringify(next));
+      } catch {}
+      return next;
+    });
+    markNotifAsRead(notifId);
+  };
+
+  const clearAllNotifications = () => {
+    const allIds = postNotifications.map(n => n.id);
+    setClearedNotifIds(prev => {
+      const merged = Array.from(new Set([...allIds, ...prev])).slice(0, 250);
+      try {
+        localStorage.setItem('osm_cleared_notif_ids', JSON.stringify(merged));
+      } catch {}
+      return merged;
+    });
+    setReadNotifIds(prev => {
+      const merged = Array.from(new Set([...allIds, ...prev])).slice(0, 250);
+      try {
+        localStorage.setItem('osm_read_notif_ids', JSON.stringify(merged));
+        localStorage.setItem('osm_notif_last_seen_at', new Date().toISOString());
+      } catch {}
+      return merged;
+    });
+    setBellRinging(false);
+  };
+
+  const openFullScreenItemImages = (images: string[], index: number, title: string, price?: string) => {
+    if (!images || images.length === 0) return;
+    setFullScreenItemZoom(1);
+    setFullScreenItemViewer({
+      images: images.slice(0, 4),
+      index: Math.max(0, Math.min(index, images.length - 1)),
+      title,
+      price
+    });
+  };
+
+  useEffect(() => {
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.getVoices();
+    }
+  }, []);
+
+  const speakLadyVoice = (phrase: string) => {
+    if (!soundEnabledRef.current) return;
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+    try {
+      window.speechSynthesis.cancel();
+      const utterance = new SpeechSynthesisUtterance(phrase);
+      const voices = window.speechSynthesis.getVoices();
+      const femaleVoice = voices.find((v) =>
+        /female|samantha|victoria|karen|moira|tessa|serena|zira|hazel|susan|aria|jenny|ava|allison|google uk english female|google us english/i.test(v.name)
+      ) || voices.find((v) => v.lang.startsWith('en'));
+
+      if (femaleVoice) {
+        utterance.voice = femaleVoice;
+      }
+      utterance.lang = 'en-US';
+      utterance.pitch = 1.18;
+      utterance.rate = 0.98;
+      utterance.volume = 1;
+      window.speechSynthesis.speak(utterance);
+    } catch {
+      // Speech synthesis unsupported or blocked
+    }
+  };
+
+  const handleToggleSound = () => {
+    const nextVal = !soundEnabled;
+    setSoundEnabled(nextVal);
+    localStorage.setItem('osm_locator_sound_enabled', String(nextVal));
+    if (nextVal) {
+      setTimeout(() => {
+        try {
+          const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+          if (AudioCtx) {
+            const ctx = new AudioCtx();
+            const osc = ctx.createOscillator();
+            const gain = ctx.createGain();
+            osc.frequency.setValueAtTime(950, ctx.currentTime);
+            gain.gain.setValueAtTime(0.12, ctx.currentTime);
+            gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.08);
+            osc.connect(gain);
+            gain.connect(ctx.destination);
+            osc.start();
+            osc.stop(ctx.currentTime + 0.08);
+          }
+        } catch {}
+      }, 20);
+    }
+  };
+
+  const [profileForm, setProfileForm] = useState<UserProfile>(userProfile);
+  const [profileLocationSuggestions, setProfileLocationSuggestions] = useState<any[]>([]);
+  const [isAutoDetecting, setIsAutoDetecting] = useState(false);
+
+  // Selected Service for viewing profile
+  const [selectedServiceProfile, setSelectedServiceProfile] = useState<ServiceItem | null>(null);
+
+  const [isSatellite, setIsSatellite] = useState(true); // Start with satellite view by default
+  const [userLatLng, setUserLatLng] = useState<[number, number] | null>(null);
+  const [searchOpen, setSearchOpen] = useState(false);
+
+  // Create / Edit / Delete Service Modal State
+  const [createModalOpen, setCreateModalOpen] = useState(false);
+  const [editingService, setEditingService] = useState<ServiceItem | null>(null);
+  const [serviceToDelete, setServiceToDelete] = useState<ServiceItem | null>(null);
+  const [isDeletingService, setIsDeletingService] = useState(false);
+  const [trade, setTrade] = useState('Construction');
+  const [providerName, setProviderName] = useState('');
+  const [serviceDescription, setServiceDescription] = useState('');
+  const [locationInput, setLocationInput] = useState('');
+  const [locationSuggestions, setLocationSuggestions] = useState<any[]>([]);
+  const [contactInfo, setContactInfo] = useState('');
+  const [isCreating, setIsCreating] = useState(false);
+
+  // Success Congratulatory Pop-up State
+  const [successModalOpen, setSuccessModalOpen] = useState(false);
+  const [successMessage, setSuccessMessage] = useState('Your action was successful!');
+
+  // Hire Request & Live Navigation State
+  const [activeHireRequest, setActiveHireRequest] = useState<HireRequest | null>(null);
+  const [incomingHireRequest, setIncomingHireRequest] = useState<HireRequest | null>(null);
+  const [waitingForAccept, setWaitingForAccept] = useState(false);
+  const [hiredService, setHiredService] = useState<ServiceItem | null>(null);
+
+  // Navigation State
+  const [navigationActive, setNavigationActive] = useState(false);
+  const [remainingDistance, setRemainingDistance] = useState('2.4 km');
+  const [remainingEta, setRemainingEta] = useState('5 mins');
+  const [hasArrived, setHasArrived] = useState(false);
+  const [serviceCurrentLoc, setServiceCurrentLoc] = useState<[number, number] | null>(null);
+
+  // Navigation Map Refs
+  const routePolylineRef = useRef<L.Polyline | null>(null);
+  const routeLineCasingRef = useRef<L.Polyline | null>(null);
+  const serviceMovingMarkerRef = useRef<L.Marker | null>(null);
+  const destMarkerRef = useRef<L.Marker | null>(null);
+  const movementTimerRef = useRef<any>(null);
+  const routeCoordsRef = useRef<[number, number][]>([]);
+  const routeIndexRef = useRef<number>(0);
+
+  // Cancellation Modal State
+  const [cancelModalOpen, setCancelModalOpen] = useState(false);
+  const [selectedCancelReason, setSelectedCancelReason] = useState(CLIENT_CANCEL_SUGGESTIONS[0]);
+  const [customCancelReason, setCustomCancelReason] = useState('');
+  const [cancellationAlert, setCancellationAlert] = useState<{ cancelledBy: string; reason: string } | null>(null);
+
+  // Star Rating & GiG Completed Modal State (User only!)
+  const [ratingModalOpen, setRatingModalOpen] = useState(false);
+  const [selectedRating, setSelectedRating] = useState(5);
+  const [hoverRating, setHoverRating] = useState(0);
+  const [ratingFeedback, setRatingFeedback] = useState('');
+
+  // Thank User Pop-up Animation Modal State
+  const [thankUserModalOpen, setThankUserModalOpen] = useState(false);
+  const [thankUserData, setThankUserData] = useState<{ serviceName: string; rating: number } | null>(null);
+
+  // Service Congratulations Pop-up Animation Modal State
+  const [serviceCongratModalOpen, setServiceCongratModalOpen] = useState(false);
+  const [serviceCongratData, setServiceCongratData] = useState<{ requestId?: string; rating: number; clientName: string; newRating: string; comment?: string } | null>(null);
+
+  const defaultCenter: [number, number] = [51.505, -0.09];
+  const defaultZoom = 13;
+
+  const clearNavigationFromMap = () => {
+    if (movementTimerRef.current) {
+      clearInterval(movementTimerRef.current);
+      movementTimerRef.current = null;
+    }
+    if (routePolylineRef.current && mapInstanceRef.current) {
+      try { mapInstanceRef.current.removeLayer(routePolylineRef.current); } catch {}
+      routePolylineRef.current = null;
+    }
+    if (routeLineCasingRef.current && mapInstanceRef.current) {
+      try { mapInstanceRef.current.removeLayer(routeLineCasingRef.current); } catch {}
+      routeLineCasingRef.current = null;
+    }
+    if (serviceMovingMarkerRef.current && mapInstanceRef.current) {
+      try { mapInstanceRef.current.removeLayer(serviceMovingMarkerRef.current); } catch {}
+      serviceMovingMarkerRef.current = null;
+    }
+    if (destMarkerRef.current && mapInstanceRef.current) {
+      try { mapInstanceRef.current.removeLayer(destMarkerRef.current); } catch {}
+      destMarkerRef.current = null;
+    }
+  };
+
+  const getRoadDirections = async (start: [number, number], end: [number, number]) => {
+    try {
+      const url = `https://router.project-osrm.org/route/v1/driving/${start[1]},${start[0]};${end[1]},${end[0]}?overview=full&geometries=geojson`;
+      const res = await fetch(url);
+      const data = await res.json();
+      if (data.routes && data.routes[0] && data.routes[0].geometry) {
+        const coords: [number, number][] = data.routes[0].geometry.coordinates.map((pt: [number, number]) => [pt[1], pt[0]]);
+        const dist = (data.routes[0].distance / 1000).toFixed(1) + ' km';
+        const duration = Math.max(1, Math.round(data.routes[0].duration / 60)) + ' mins';
+        return { coords, dist, duration };
+      }
+    } catch (err) {
+      console.warn('OSRM routing fallback:', err);
+    }
+    // High-contrast natural road-curve fallback
+    const fallbackCoords: [number, number][] = [];
+    const segments = 24;
+    for (let i = 0; i <= segments; i++) {
+      const factor = i / segments;
+      const curve = Math.sin(factor * Math.PI) * 0.0035;
+      fallbackCoords.push([
+        start[0] + (end[0] - start[0]) * factor + curve,
+        start[1] + (end[1] - start[1]) * factor + curve
+      ]);
+    }
+    return { coords: fallbackCoords, dist: '2.5 km', duration: '6 mins' };
+  };
+
+  const startNavigationRoute = async (request: HireRequest) => {
+    if (!mapInstanceRef.current) return;
+    const map = mapInstanceRef.current;
+
+    clearNavigationFromMap();
+
+    let startPt: [number, number] = [Number(request.serviceLat) || defaultCenter[0], Number(request.serviceLng) || defaultCenter[1]];
+    const endPt: [number, number] = [Number(request.clientLat) || defaultCenter[0], Number(request.clientLng) || defaultCenter[1]];
+
+    // Ensure visible road route & live service movement even if service and user coordinates are very close
+    if (Math.abs(startPt[0] - endPt[0]) < 0.001 && Math.abs(startPt[1] - endPt[1]) < 0.001) {
+      startPt = [endPt[0] + 0.011, endPt[1] - 0.014];
+    }
+
+    const { coords, dist, duration } = await getRoadDirections(startPt, endPt);
+    routeCoordsRef.current = coords;
+    routeIndexRef.current = 0;
+    setRemainingDistance(dist);
+    setRemainingEta(duration);
+    setHasArrived(false);
+    setServiceCurrentLoc(coords[0]);
+
+    // Concise lady voice announcement on navigation start
+    speakLadyVoice('Start navigation');
+
+    // Outer road glow casing
+    const casing = L.polyline(coords, {
+      color: '#1e3a8a',
+      weight: 8,
+      opacity: 0.7,
+      lineCap: 'round',
+      lineJoin: 'round'
+    }).addTo(map);
+    routeLineCasingRef.current = casing;
+
+    // Main road polyline
+    const polyline = L.polyline(coords, {
+      color: '#2563eb',
+      weight: 5,
+      opacity: 0.95,
+      lineCap: 'round',
+      lineJoin: 'round'
+    }).addTo(map);
+    routePolylineRef.current = polyline;
+
+    // Destination Pin (User Destination)
+    const destIcon = L.divIcon({
+      className: 'dest-pin',
+      html: `
+        <div style="position: relative; display: flex; flex-direction: column; align-items: center; transform: translate(-50%, -100%);">
+          <div style="background-color: #ef4444; color: white; padding: 4px 10px; border-radius: 9999px; font-size: 11px; font-weight: 700; box-shadow: 0 4px 10px rgba(239, 68, 68, 0.4); white-space: nowrap; margin-bottom: 2px;">
+            🎯 ${request.destination || 'User Destination'}
+          </div>
+          <div style="width: 14px; height: 14px; background-color: #ef4444; transform: rotate(45deg); border: 2px solid white; box-shadow: 0 2px 4px rgba(0,0,0,0.2);"></div>
+        </div>
+      `,
+      iconSize: [0, 0]
+    });
+    const destMarker = L.marker(endPt, { icon: destIcon }).addTo(map);
+    destMarker.bindPopup(`<b>Destination</b><br/>${request.destination}<br/>Client: ${request.clientName}`);
+    destMarkerRef.current = destMarker;
+
+    // Moving Service Marker with service face selfie or logo
+    const serviceAvatar = request.serviceProviderLogo
+      ? `<img src="${request.serviceProviderLogo}" style="width: 100%; height: 100%; object-fit: cover;" />`
+      : `<span style="font-size: 18px;">🚗</span>`;
+
+    const serviceIcon = L.divIcon({
+      className: 'service-nav-pin',
+      html: `
+        <div style="position: relative; display: flex; align-items: center; justify-content: center; width: 48px; height: 48px; transform: translate(-50%, -50%);">
+          <div style="position: absolute; width: 50px; height: 50px; background-color: #2563eb; border-radius: 50%; opacity: 0.35; animation: ping 1.5s infinite;"></div>
+          <div style="width: 40px; height: 40px; border-radius: 50%; border: 3px solid #2563eb; background-color: #ffffff; overflow: hidden; display: flex; align-items: center; justify-content: center; box-shadow: 0 4px 14px rgba(0,0,0,0.3); font-weight: bold; font-size: 13px;">
+            ${serviceAvatar}
+          </div>
+        </div>
+      `,
+      iconSize: [0, 0]
+    });
+    const sMarker = L.marker(coords[0], { icon: serviceIcon }).addTo(map);
+    sMarker.bindPopup(`<b>${request.serviceName}</b><br/>${request.serviceTrade || 'Service'} En Route`);
+    serviceMovingMarkerRef.current = sMarker;
+
+    // Fit map bounds safely to show entire road route
+    try {
+      const size = map.getSize();
+      if (size && size.x > 50 && size.y > 50) {
+        map.fitBounds(polyline.getBounds(), { padding: [90, 90] });
+      }
+    } catch {}
+
+    // Step-by-step movement along road waypoints so user monitors service movement
+    const totalDistNum = parseFloat(dist) || 3.0;
+    const totalMinsNum = parseInt(duration) || 6;
+
+    movementTimerRef.current = setInterval(() => {
+      routeIndexRef.current += 1;
+      const curIdx = routeIndexRef.current;
+      if (curIdx < coords.length) {
+        const pt = coords[curIdx];
+        setServiceCurrentLoc(pt);
+        if (serviceMovingMarkerRef.current) {
+          serviceMovingMarkerRef.current.setLatLng(pt);
+        }
+        const remainingRatio = Math.max(0, 1 - (curIdx / coords.length));
+        const remD = (totalDistNum * remainingRatio).toFixed(1);
+        setRemainingDistance(remD > '0.1' ? `${remD} km` : `${Math.round(remainingRatio * 800)} m`);
+        setRemainingEta(`${Math.max(1, Math.round(totalMinsNum * remainingRatio))} mins`);
+      } else {
+        setHasArrived(true);
+        setRemainingDistance('0 m (Arrived)');
+        setRemainingEta('Arrived!');
+        speakLadyVoice('Arrived at destination');
+        if (movementTimerRef.current) {
+          clearInterval(movementTimerRef.current);
+          movementTimerRef.current = null;
+        }
+      }
+    }, 1800);
+  };
+
+  const initials = userProfile.name && userProfile.surname 
+    ? `${userProfile.name[0]}${userProfile.surname[0]}`.toUpperCase() 
+    : 'OM';
+
+  const userProfileRef = useRef<UserProfile>(userProfile);
+  useEffect(() => {
+    userProfileRef.current = userProfile;
+  }, [userProfile]);
+
+  const activeTabRef = useRef<'seekers' | 'referrals' | 'gigs' | 'market' | 'profile'>(activeTab);
+  useEffect(() => {
+    activeTabRef.current = activeTab;
+  }, [activeTab]);
+
+  const [quotaExceededNotice, setQuotaExceededNotice] = useState<string | null>(null);
+  useEffect(() => {
+    const handleQuotaEvent = (e: Event) => {
+      const customEvent = e as CustomEvent;
+      if (customEvent.detail?.message) {
+        setQuotaExceededNotice(customEvent.detail.message);
+      } else {
+        setQuotaExceededNotice('Firestore free tier quota limit exceeded. Running in offline/cached mode.');
+      }
+    };
+    window.addEventListener('firestore_quota_exceeded', handleQuotaEvent);
+    return () => window.removeEventListener('firestore_quota_exceeded', handleQuotaEvent);
+  }, []);
+
+  // Test Firestore connection on startup
+  useEffect(() => {
+    getDocFromServer(doc(db, 'test', 'connection')).catch(() => {});
+  }, []);
+
+  // Sync services from Firestore real-time collection + post notifications
+  useEffect(() => {
+    const unsub = onSnapshot(collection(db, 'services'), (snapshot) => {
+      const list: ServiceItem[] = [];
+      snapshot.forEach(docSnap => {
+        const data = docSnap.data();
+        const rawLat = Number(data.lat);
+        const rawLng = Number(data.lng);
+        list.push({
+          id: docSnap.id,
+          ...data,
+          lat: isFinite(rawLat) ? rawLat : defaultCenter[0],
+          lng: isFinite(rawLng) ? rawLng : defaultCenter[1]
+        } as ServiceItem);
+      });
+      setServices(list);
+
+      const onlineServices = list.filter(s => s.isOnline !== false);
+      if (!servicesSnapInitRef.current) {
+        servicesSnapInitRef.current = true;
+        list.forEach(s => knownServiceIdsRef.current.add(s.id));
+        const lastSeenAt = localStorage.getItem('osm_notif_last_seen_at') || '';
+        const seededNotifs: PostNotification[] = onlineServices
+          .slice()
+          .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''))
+          .slice(0, 8)
+          .map(s => ({
+            id: `svc_${s.id}`,
+            kind: 'service',
+            refId: s.id,
+            title: `${s.name} • ${s.trade}`,
+            subtitle: s.description || 'Service is online and ready to hire',
+            location: s.location,
+            image: s.providerLogo,
+            createdAt: s.createdAt || ''
+          }));
+
+        if (!lastSeenAt && seededNotifs.length > 0) {
+          setReadNotifIds(prev => {
+            const merged = Array.from(new Set([...prev, ...seededNotifs.map(n => n.id)])).slice(0, 150);
+            try {
+              localStorage.setItem('osm_read_notif_ids', JSON.stringify(merged));
+              localStorage.setItem('osm_notif_last_seen_at', new Date().toISOString());
+            } catch {}
+            return merged;
+          });
+        } else if (lastSeenAt && seededNotifs.some(n => n.createdAt && n.createdAt > lastSeenAt) && notificationsEnabledRef.current && notifyServicesEnabledRef.current) {
+          setBellRinging(true);
+          setTimeout(() => setBellRinging(false), 1500);
+        }
+
+        if (seededNotifs.length > 0) {
+          setPostNotifications(prev => {
+            const existingIds = new Set(prev.map(p => p.id));
+            const merged = [...seededNotifs.filter(n => !existingIds.has(n.id)), ...prev];
+            merged.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+            return merged.slice(0, 30);
+          });
+        }
+      } else {
+        const newlyAdded = onlineServices.filter(s => !knownServiceIdsRef.current.has(s.id));
+        list.forEach(s => knownServiceIdsRef.current.add(s.id));
+        if (newlyAdded.length > 0) {
+          const freshNotifs: PostNotification[] = newlyAdded.map(s => ({
+            id: `svc_${s.id}`,
+            kind: 'service',
+            refId: s.id,
+            title: `${s.name} • ${s.trade}`,
+            subtitle: s.description || 'New service posted nearby',
+            location: s.location,
+            image: s.providerLogo,
+            createdAt: s.createdAt || new Date().toISOString()
+          }));
+          setPostNotifications(prev => {
+            const existingIds = new Set(prev.map(p => p.id));
+            return [...freshNotifs.filter(n => !existingIds.has(n.id)), ...prev].slice(0, 30);
+          });
+          if (notificationsEnabledRef.current && notifyServicesEnabledRef.current) {
+            setBellRinging(true);
+            setTimeout(() => setBellRinging(false), 1500);
+            playNotificationBellSound();
+          }
+        }
+      }
+    }, (err) => {
+      handleSnapshotError(err, 'Services sync error');
+    });
+    return () => unsub();
+  }, []);
+
+  // Sync market listings from Firestore real-time collection + post notifications
+  useEffect(() => {
+    const unsub = onSnapshot(collection(db, 'marketListings'), (snapshot) => {
+      const list: MarketListing[] = [];
+      snapshot.forEach(docSnap => {
+        list.push({
+          id: docSnap.id,
+          ...(docSnap.data() as Omit<MarketListing, 'id'>)
+        });
+      });
+      list.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+      setMarketListings(list);
+
+      const marketOnly = list.filter(m => m.type === 'market');
+      if (!marketSnapInitRef.current) {
+        marketSnapInitRef.current = true;
+        list.forEach(m => knownMarketIdsRef.current.add(m.id));
+        const lastSeenAt = localStorage.getItem('osm_notif_last_seen_at') || '';
+        const seededNotifs: PostNotification[] = marketOnly.slice(0, 8).map(m => ({
+          id: `mkt_${m.id}`,
+          kind: 'market',
+          refId: m.id,
+          title: m.title,
+          subtitle: `${m.category}${m.priceOrReward ? ` • ${m.priceOrReward}` : ''}`,
+          location: m.location,
+          image: m.images && m.images[0] ? m.images[0] : m.providerLogo,
+          createdAt: m.createdAt || ''
+        }));
+
+        if (!lastSeenAt && seededNotifs.length > 0) {
+          setReadNotifIds(prev => {
+            const merged = Array.from(new Set([...prev, ...seededNotifs.map(n => n.id)])).slice(0, 150);
+            try {
+              localStorage.setItem('osm_read_notif_ids', JSON.stringify(merged));
+              localStorage.setItem('osm_notif_last_seen_at', new Date().toISOString());
+            } catch {}
+            return merged;
+          });
+        } else if (lastSeenAt && seededNotifs.some(n => n.createdAt && n.createdAt > lastSeenAt) && notificationsEnabledRef.current && notifyItemsEnabledRef.current) {
+          setBellRinging(true);
+          setTimeout(() => setBellRinging(false), 1500);
+        }
+
+        if (seededNotifs.length > 0) {
+          setPostNotifications(prev => {
+            const existingIds = new Set(prev.map(p => p.id));
+            const merged = [...seededNotifs.filter(n => !existingIds.has(n.id)), ...prev];
+            merged.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+            return merged.slice(0, 30);
+          });
+        }
+      } else {
+        const newlyAdded = marketOnly.filter(m => !knownMarketIdsRef.current.has(m.id));
+        list.forEach(m => knownMarketIdsRef.current.add(m.id));
+        if (newlyAdded.length > 0) {
+          const freshNotifs: PostNotification[] = newlyAdded.map(m => ({
+            id: `mkt_${m.id}`,
+            kind: 'market',
+            refId: m.id,
+            title: m.title,
+            subtitle: `${m.category}${m.priceOrReward ? ` • ${m.priceOrReward}` : ''}`,
+            location: m.location,
+            image: m.images && m.images[0] ? m.images[0] : m.providerLogo,
+            createdAt: m.createdAt || new Date().toISOString()
+          }));
+          setPostNotifications(prev => {
+            const existingIds = new Set(prev.map(p => p.id));
+            return [...freshNotifs.filter(n => !existingIds.has(n.id)), ...prev].slice(0, 30);
+          });
+          if (notificationsEnabledRef.current && notifyItemsEnabledRef.current) {
+            setBellRinging(true);
+            setTimeout(() => setBellRinging(false), 1500);
+            playNotificationBellSound();
+          }
+        }
+      }
+    }, (err) => {
+      handleSnapshotError(err, 'Market listings sync error');
+    });
+    return () => unsub();
+  }, []);
+
+  // Sync referrals who joined ONLY through the current user's invite link
+  useEffect(() => {
+    if (!currentUid) {
+      setJoinedReferrals([]);
+      setMyReferralRecord(null);
+      setReferralApprovedCongratModalOpen(false);
+      setReferralApprovedCongratData(null);
+      shownApprovalSignatureRef.current = null;
+      setIncomingMarketRequests([]);
+      setSentMarketRequests([]);
+      setActiveOwnerMarketPopup(null);
+      setActiveBuyerMarketAlert(null);
+      dismissedOwnerMarketPopupIdsRef.current.clear();
+      ackedBuyerMarketAlertIdsRef.current.clear();
+      alertedOwnerMarketReqIdsRef.current.clear();
+      return;
+    }
+
+    const referralsQueryRef = query(
+      collection(db, 'referrals'),
+      where('referrerId', '==', currentUid),
+      limit(50)
+    );
+    const unsubReferrals = onSnapshot(referralsQueryRef, (snapshot) => {
+      const list: ReferralJoin[] = [];
+      snapshot.forEach(docSnap => {
+        list.push({
+          id: docSnap.id,
+          ...(docSnap.data() as Omit<ReferralJoin, 'id'>)
+        });
+      });
+      list.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+      setJoinedReferrals(list);
+    }, (err) => {
+      handleSnapshotError(err, 'Referrals sync error');
+    });
+
+    const myReferralDocRef = doc(db, 'referrals', currentUid);
+    const unsubMyReferral = onSnapshot(myReferralDocRef, (docSnap) => {
+      if (docSnap.exists()) {
+        const record: ReferralJoin = {
+          id: docSnap.id,
+          ...(docSnap.data() as Omit<ReferralJoin, 'id'>)
+        };
+        setMyReferralRecord(record);
+
+        if (record.status === 'approved') {
+          const eventSig = record.reviewedAt || record.createdAt || 'approved';
+          let ackedSig: string | null = null;
+          try {
+            ackedSig = localStorage.getItem(`osm_referral_approved_ack_${currentUid}`);
+          } catch {}
+          if (ackedSig !== eventSig && shownApprovalSignatureRef.current !== eventSig) {
+            shownApprovalSignatureRef.current = eventSig;
+            setReferralApprovedCongratData(record);
+            setReferralApprovedCongratModalOpen(true);
+            playCelebrationChime();
+          }
+        } else {
+          setReferralApprovedCongratModalOpen(false);
+        }
+      } else {
+        setMyReferralRecord(null);
+      }
+    }, (err) => {
+      handleSnapshotError(err, 'My referral status sync error');
+    });
+
+    // Real-time Market Viewing & Buy Requests for Owner
+    const ownerMarketReqQuery = query(
+      collection(db, 'marketRequests'),
+      where('ownerId', '==', currentUid),
+      limit(30)
+    );
+    const unsubOwnerMarketReqs = onSnapshot(ownerMarketReqQuery, (snapshot) => {
+      const list: MarketRequest[] = [];
+      snapshot.forEach((docSnap) => {
+        list.push({
+          id: docSnap.id,
+          ...(docSnap.data() as Omit<MarketRequest, 'id'>)
+        });
+      });
+      list.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+      setIncomingMarketRequests(list);
+
+      const nextPending = list.find(
+        (r) => r.status === 'pending' && !dismissedOwnerMarketPopupIdsRef.current.has(r.id)
+      );
+      if (nextPending) {
+        setActiveOwnerMarketPopup((prev) => {
+          if (prev && prev.id === nextPending.id) return nextPending;
+          return prev || nextPending;
+        });
+        if (!alertedOwnerMarketReqIdsRef.current.has(nextPending.id)) {
+          alertedOwnerMarketReqIdsRef.current.add(nextPending.id);
+          playCelebrationChime();
+        }
+      } else {
+        setActiveOwnerMarketPopup((prev) => {
+          if (!prev) return null;
+          const stillPending = list.find((r) => r.id === prev.id && r.status === 'pending');
+          return stillPending || null;
+        });
+      }
+    }, (err) => {
+      handleSnapshotError(err, 'Incoming market requests sync error');
+    });
+
+    // Real-time Market Viewing & Buy Requests sent by Current User (Buyer)
+    const buyerMarketReqQuery = query(
+      collection(db, 'marketRequests'),
+      where('buyerId', '==', currentUid),
+      limit(30)
+    );
+    const unsubBuyerMarketReqs = onSnapshot(buyerMarketReqQuery, (snapshot) => {
+      const list: MarketRequest[] = [];
+      snapshot.forEach((docSnap) => {
+        list.push({
+          id: docSnap.id,
+          ...(docSnap.data() as Omit<MarketRequest, 'id'>)
+        });
+      });
+      list.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+      setSentMarketRequests(list);
+
+      const unackedDecision = list.find(
+        (r) =>
+          (r.status === 'accepted' || r.status === 'rejected') &&
+          !r.buyerNotified &&
+          !ackedBuyerMarketAlertIdsRef.current.has(r.id)
+      );
+      if (unackedDecision) {
+        setActiveBuyerMarketAlert(unackedDecision);
+        if (unackedDecision.status === 'accepted') {
+          playCelebrationChime();
+        }
+      }
+    }, (err) => {
+      handleSnapshotError(err, 'Sent market requests sync error');
+    });
+
+    return () => {
+      unsubReferrals();
+      unsubMyReferral();
+      unsubOwnerMarketReqs();
+      unsubBuyerMarketReqs();
+    };
+  }, [currentUid]);
+
+  // Load owner-only private bank transfer details when signed in
+  useEffect(() => {
+    if (!currentUid) {
+      setSavedBankDetails(null);
+      setIsEditingBankDetails(false);
+      setShowFullBankAccountNumber(false);
+      setBankDetailsFeedback(null);
+      setBankHolderName('');
+      setBankNameInput('');
+      setBankAccountNumber('');
+      setBankAccountType('Checking');
+      setBankRoutingCode('');
+      setBankSwiftIban('');
+      setBankPayoutNote('');
+      return;
+    }
+
+    let cancelled = false;
+    setIsLoadingBankDetails(true);
+    const bankDocPath = `users/${currentUid}/private/bankTransfer`;
+    getDoc(doc(db, 'users', currentUid, 'private', 'bankTransfer'))
+      .then((snap) => {
+        if (cancelled) return;
+        if (snap.exists()) {
+          const data = snap.data() as BankTransferDetails;
+          setSavedBankDetails(data);
+          setBankHolderName(data.accountHolderName || '');
+          setBankNameInput(data.bankName || '');
+          setBankAccountNumber(data.accountNumber || '');
+          setBankAccountType(data.accountType || 'Checking');
+          setBankRoutingCode(data.routingOrBranchCode || '');
+          setBankSwiftIban(data.swiftOrIban || '');
+          setBankPayoutNote(data.payoutNote || '');
+          setIsEditingBankDetails(false);
+        } else {
+          setSavedBankDetails(null);
+          setIsEditingBankDetails(true);
+        }
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        console.warn(`Could not load ${bankDocPath}:`, err);
+      })
+      .finally(() => {
+        if (!cancelled) setIsLoadingBankDetails(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [currentUid]);
+
+  // Firebase Auth State Listener & Profile Synchronization
+  useEffect(() => {
+    const unsubAuth = onAuthStateChanged(auth, async (firebaseUser) => {
+      setCurrentUid(firebaseUser ? firebaseUser.uid : null);
+      if (!firebaseUser) return;
+
+      const cacheKey = `osm_user_profile_cache_${firebaseUser.uid}`;
+      try {
+        const cached = localStorage.getItem(cacheKey);
+        if (cached) {
+          const parsed = JSON.parse(cached);
+          setUserProfile(parsed);
+          setProfileForm(parsed);
+          if (parsed.isVerified) setAuthStep('verified_profile');
+        }
+      } catch {}
+
+      try {
+        const userDocRef = doc(db, 'users', firebaseUser.uid);
+        const userDoc = await getDoc(userDocRef);
+        const activeRefUid = extractReferrerId(invitedByUid || localStorage.getItem('osm_pending_referrer_uid') || '');
+        const validReferrer = activeRefUid && activeRefUid !== firebaseUser.uid ? activeRefUid : undefined;
+
+        if (userDoc.exists()) {
+          const data = userDoc.data() as UserProfile;
+          const mergedData = (!data.isVerified && !data.referredBy && validReferrer)
+            ? { ...data, referredBy: validReferrer }
+            : data;
+          setUserProfile(mergedData);
+          setProfileForm(mergedData);
+          try {
+            localStorage.setItem(cacheKey, JSON.stringify(mergedData));
+          } catch {}
+
+          if (mergedData.countryCode) {
+            const mapped = getCurrencyForCountryCode(mergedData.countryCode, mergedData.countryName);
+            setUserCountryCode(mapped.countryCode);
+            setDetectedCountryName(mapped.countryName);
+          } else if (mergedData.location && localStorage.getItem('osm_currency_manual') !== 'true') {
+            const guessedCode = extractCountryCodeFromLocationText(mergedData.location);
+            if (guessedCode) {
+              const mapped = getCurrencyForCountryCode(guessedCode);
+              setUserCountryCode(mapped.countryCode);
+              setDetectedCountryName(mapped.countryName);
+            }
+          }
+          if (typeof mergedData.notificationsEnabled === 'boolean') {
+            setNotificationsEnabled(mergedData.notificationsEnabled);
+          }
+          if (typeof mergedData.notifyServicesEnabled === 'boolean') {
+            setNotifyServicesEnabled(mergedData.notifyServicesEnabled);
+          }
+          if (typeof mergedData.notifyItemsEnabled === 'boolean') {
+            setNotifyItemsEnabled(mergedData.notifyItemsEnabled);
+          }
+          if (typeof mergedData.notificationSoundEnabled === 'boolean') {
+            setNotificationSoundEnabled(mergedData.notificationSoundEnabled);
+          }
+          if (typeof mergedData.nearbyMilesRadius === 'number' && mergedData.nearbyMilesRadius > 0) {
+            setNearbyMilesRadius(mergedData.nearbyMilesRadius);
+            setCustomMilesInput(String(mergedData.nearbyMilesRadius));
+          }
+          if (mergedData.isVerified) {
+            setAuthStep('verified_profile');
+          }
+        } else {
+          const initialProfile: UserProfile = {
+            email: firebaseUser.email || '',
+            name: firebaseUser.displayName?.split(' ')[0] || '',
+            surname: firebaseUser.displayName?.split(' ').slice(1).join(' ') || '',
+            location: '',
+            contact: '',
+            selfieUrl: firebaseUser.photoURL || null,
+            idDocumentUploaded: false,
+            isVerified: false,
+            isLocked: false,
+            ...(validReferrer ? { referredBy: validReferrer } : {})
+          };
+          setUserProfile(initialProfile);
+          setProfileForm(initialProfile);
+          try {
+            localStorage.setItem(cacheKey, JSON.stringify(initialProfile));
+          } catch {}
+          await setDoc(userDocRef, initialProfile).catch(() => {});
+        }
+      } catch (err) {
+        console.warn('Non-blocking onAuthStateChanged Firestore profile sync skipped:', err);
+      }
+
+      // Bring user's services back online on login (non-blocking)
+      try {
+        const userServicesSnap = await getDocs(
+          query(collection(db, 'services'), where('userId', '==', firebaseUser.uid))
+        );
+        const restorePromises: Promise<void>[] = [];
+        userServicesSnap.forEach((svcDoc) => {
+          const svcData = svcDoc.data();
+          if (!svcData.manuallyOffline && svcData.isOnline === false) {
+            restorePromises.push(updateDoc(doc(db, 'services', svcDoc.id), { isOnline: true }));
+          }
+        });
+        if (restorePromises.length > 0) {
+          await Promise.all(restorePromises);
+        }
+      } catch (err) {
+        console.warn('Error restoring service online status (quota/offline):', err);
+      }
+    });
+    return () => unsubAuth();
+  }, []);
+
+  // Real-time synchronization of hireRequests for active user
+  useEffect(() => {
+    if (!currentUid) return;
+    const unsub = onSnapshot(collection(db, 'hireRequests'), (snapshot) => {
+      snapshot.docChanges().forEach((change) => {
+        const data = { id: change.doc.id, ...change.doc.data() } as HireRequest;
+        
+        // If current user is client
+        if (data.clientId === currentUid) {
+          if (data.status === 'pending' && change.type === 'added') {
+            const ageMs = Date.now() - new Date(data.createdAt).getTime();
+            if (ageMs < 15 * 60 * 1000) {
+              setActiveHireRequest(data);
+              setWaitingForAccept(true);
+            }
+          } else if (data.status === 'accepted' || data.status === 'in_progress') {
+            setWaitingForAccept(false);
+            setActiveHireRequest(data);
+            setNavigationActive(true);
+            setActiveTab('gigs');
+          } else if (data.status === 'declined' && change.type === 'modified') {
+            setWaitingForAccept(false);
+            setActiveHireRequest(null);
+            setCancellationAlert({
+              cancelledBy: 'Service Provider',
+              reason: 'The service provider declined this request.'
+            });
+          } else if (data.status === 'cancelled' && !data.cancelNotified && (change.type === 'modified' || data.cancelledBy === 'service')) {
+            setWaitingForAccept(false);
+            setNavigationActive(false);
+            setActiveHireRequest(null);
+            clearNavigationFromMap();
+            if (data.cancelledBy === 'service') {
+              setCancellationAlert({
+                cancelledBy: 'Service Provider',
+                reason: data.cancelReason || 'No reason provided'
+              });
+              updateDoc(doc(db, 'hireRequests', data.id), { cancelNotified: true }).catch(() => {});
+            }
+          }
+        }
+
+        // If current user is the service provider
+        if (data.serviceProviderId === currentUid) {
+          if (data.status === 'pending') {
+            setIncomingHireRequest(data);
+          } else if (data.status === 'accepted' || data.status === 'in_progress') {
+            setIncomingHireRequest(null);
+            setActiveHireRequest(data);
+            setNavigationActive(true);
+            setActiveTab('gigs');
+          } else if (data.status === 'completed' && !data.serviceNotified) {
+            setServiceCongratData({
+              requestId: data.id,
+              rating: data.rating || 5,
+              clientName: data.clientName || 'Client',
+              newRating: `${(data.rating || 5).toFixed(1)}`,
+              comment: data.ratingComment
+            });
+            setServiceCongratModalOpen(true);
+            setNavigationActive(false);
+            setActiveHireRequest(null);
+            clearNavigationFromMap();
+            updateDoc(doc(db, 'hireRequests', data.id), { serviceNotified: true }).catch(() => {});
+          } else if (data.status === 'cancelled' && !data.cancelNotified && (change.type === 'modified' || data.cancelledBy === 'user')) {
+            setNavigationActive(false);
+            setActiveHireRequest(null);
+            setIncomingHireRequest(null);
+            clearNavigationFromMap();
+            if (data.cancelledBy === 'user') {
+              setCancellationAlert({
+                cancelledBy: 'User (Client)',
+                reason: data.cancelReason || 'No reason provided'
+              });
+              updateDoc(doc(db, 'hireRequests', data.id), { cancelNotified: true }).catch(() => {});
+            }
+          }
+        }
+      });
+    }, (err) => {
+      handleSnapshotError(err, 'Hire requests sync error');
+    });
+    return () => unsub();
+  }, [currentUid]);
+
+  // Trigger navigation route plotting when GiGs tab is active
+  useEffect(() => {
+    if (activeTab === 'gigs' && navigationActive && activeHireRequest) {
+      const timer = setTimeout(() => {
+        if (!routePolylineRef.current) {
+          startNavigationRoute(activeHireRequest);
+        }
+      }, 350);
+      return () => clearTimeout(timer);
+    }
+  }, [activeTab, navigationActive, activeHireRequest]);
+
+  const startCamera = async () => {
+    try {
+      setCameraError(false);
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' } });
+      if (videoRef.current) {
+        videoRef.current.srcObject = stream;
+        setCameraActive(true);
+      }
+    } catch (err) {
+      console.warn('Camera error:', err);
+      setCameraError(true);
+    }
+  };
+
+  useEffect(() => {
+    if (authStep === 'verify_selfie' && !tempSelfie) {
+      startCamera();
+    }
+  }, [authStep]);
+
+  const handleGoogleSignIn = async () => {
+    try {
+      const provider = new GoogleAuthProvider();
+      provider.setCustomParameters({ prompt: 'select_account' });
+      const result = await signInWithPopup(auth, provider);
+      const user = result.user;
+
+      setCurrentUid(user.uid);
+      const activeRefUid = extractReferrerId(manualReferralInput || invitedByUid || localStorage.getItem('osm_pending_referrer_uid') || '');
+      const validReferrer = activeRefUid && activeRefUid !== user.uid ? activeRefUid : undefined;
+
+      const baseProfile: UserProfile = {
+        email: user.email || '',
+        name: user.displayName?.split(' ')[0] || 'Google',
+        surname: user.displayName?.split(' ').slice(1).join(' ') || 'User',
+        location: '',
+        contact: '',
+        selfieUrl: user.photoURL || null,
+        idDocumentUploaded: false,
+        isVerified: false,
+        isLocked: false,
+        ...(validReferrer ? { referredBy: validReferrer } : {})
+      };
+      setUserProfile(baseProfile);
+      setProfileForm(baseProfile);
+      setAuthStep('verify_selfie');
+
+      // Non-blocking background check for existing verified profile
+      try {
+        const userDocRef = doc(db, 'users', user.uid);
+        const userDoc = await getDoc(userDocRef);
+        if (userDoc.exists()) {
+          const data = userDoc.data() as UserProfile;
+          if (data.isVerified) {
+            setUserProfile(data);
+            setProfileForm(data);
+            setAuthStep('verified_profile');
+            setSuccessMessage(`Welcome back, ${data.name || 'User'}! You are signed in.`);
+            setSuccessModalOpen(true);
+            setActiveTab('gigs');
+          }
+        }
+      } catch (docErr) {
+        console.warn('Non-blocking Google sign-in user doc check skipped (quota/offline):', docErr);
+      }
+    } catch (err: any) {
+      console.warn('Google Sign-In popup error:', err);
+      if (err.code !== 'auth/popup-closed-by-user') {
+        alert(err.message || 'Google Sign-In failed.');
+      }
+    }
+  };
+
+  const handleEmailAuthSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!emailInput || !passwordInput) return;
+
+    if (authMode === 'register') {
+      try {
+        const userCredential = await createUserWithEmailAndPassword(auth, emailInput, passwordInput);
+        const activeRefUid = extractReferrerId(manualReferralInput || invitedByUid || localStorage.getItem('osm_pending_referrer_uid') || '');
+        const validReferrer = activeRefUid && activeRefUid !== userCredential.user.uid ? activeRefUid : undefined;
+
+        const newProfile: UserProfile = {
+          email: userCredential.user.email || emailInput,
+          name: '',
+          surname: '',
+          location: '',
+          contact: '',
+          selfieUrl: null,
+          idDocumentUploaded: false,
+          isVerified: false,
+          isLocked: false,
+          ...(validReferrer ? { referredBy: validReferrer } : {})
+        };
+        setUserProfile(newProfile);
+        setProfileForm(newProfile);
+        await setDoc(doc(db, 'users', userCredential.user.uid), newProfile, { merge: true });
+        setAuthStep('verify_selfie');
+      } catch (err: any) {
+        if (err.code === 'auth/email-already-in-use') {
+          // Prevent registering again and direct user to sign in instead
+          setAuthMode('signin');
+          alert('This account is already registered. Please sign in with your password instead.');
+          return;
+        }
+        alert(err.message || 'Registration failed.');
+      }
+    } else {
+      // Sign-in mode
+      try {
+        const userCredential = await signInWithEmailAndPassword(auth, emailInput, passwordInput);
+        const userDocRef = doc(db, 'users', userCredential.user.uid);
+        const userDoc = await getDoc(userDocRef);
+        if (userDoc.exists()) {
+          const data = userDoc.data() as UserProfile;
+          setUserProfile(data);
+          setProfileForm(data);
+          if (data.isVerified) {
+            setAuthStep('verified_profile');
+            setSuccessMessage(`Welcome back, ${data.name || 'User'}!`);
+            setSuccessModalOpen(true);
+            setActiveTab('gigs');
+            return;
+          }
+        }
+        // If not yet verified, direct to verification
+        setAuthStep('verify_selfie');
+      } catch (err: any) {
+        if (err.code === 'auth/user-not-found' || err.code === 'auth/invalid-credential') {
+          alert('Account not found or invalid password. If you are a new user, please switch to Register.');
+        } else {
+          alert(err.message || 'Failed to sign in.');
+        }
+      }
+    }
+  };
+
+  const captureSelfie = () => {
+    if (videoRef.current && canvasRef.current) {
+      const video = videoRef.current;
+      const canvas = canvasRef.current;
+      const rawW = video.videoWidth || 480;
+      const rawH = video.videoHeight || 360;
+      const maxDim = 480;
+      let targetW = rawW;
+      let targetH = rawH;
+      if (targetW > maxDim || targetH > maxDim) {
+        if (targetW >= targetH) {
+          targetH = Math.round((targetH * maxDim) / targetW);
+          targetW = maxDim;
+        } else {
+          targetW = Math.round((targetW * maxDim) / targetH);
+          targetH = maxDim;
+        }
+      }
+      canvas.width = targetW;
+      canvas.height = targetH;
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        ctx.drawImage(video, 0, 0, targetW, targetH);
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.78);
+        setTempSelfie(dataUrl);
+        const tracks = (video.srcObject as MediaStream)?.getTracks();
+        tracks?.forEach(t => t.stop());
+        setCameraActive(false);
+      }
+    }
+  };
+
+  const handleSelfieFallbackFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = async () => {
+      if (typeof reader.result === 'string') {
+        const compressed = await compressImageDataUrl(reader.result, 480, 0.78);
+        setTempSelfie(compressed);
+        const tracks = (videoRef.current?.srcObject as MediaStream)?.getTracks();
+        tracks?.forEach(t => t.stop());
+        setCameraActive(false);
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleSelfieSubmit = async () => {
+    if (!tempSelfie) return;
+    const updated = { ...userProfile, selfieUrl: tempSelfie };
+    setUserProfile(updated);
+    if (auth.currentUser) {
+      await setDoc(doc(db, 'users', auth.currentUser.uid), updated, { merge: true });
+    }
+    setAuthStep('verify_id');
+  };
+
+  const handleIdUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files;
+    if (!files || files.length === 0) return;
+
+    const newDocs: ReferralIdDocument[] = [...uploadedIdDocs];
+    for (let i = 0; i < files.length && newDocs.length < 3; i++) {
+      const file = files[i];
+      if (file.type.startsWith('image/')) {
+        const rawDataUrl = await new Promise<string>((resolve) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+          reader.readAsDataURL(file);
+        });
+        if (rawDataUrl) {
+          let compressed = await compressImageDataUrl(rawDataUrl, 1024, 0.74);
+          if (compressed.length > 440000) {
+            compressed = await compressImageDataUrl(rawDataUrl, 720, 0.62);
+          }
+          newDocs.push({
+            name: file.name.slice(0, 128),
+            fileType: 'image/jpeg',
+            dataUrl: compressed
+          });
+        }
+      } else if (file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf')) {
+        if (file.size > 320 * 1024) {
+          alert(`PDF "${file.name}" is larger than 320KB. Please upload a smaller PDF or a photo (JPG/PNG) of your ID document.`);
+          continue;
+        }
+        const pdfDataUrl = await new Promise<string>((resolve) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+          reader.readAsDataURL(file);
+        });
+        if (pdfDataUrl && pdfDataUrl.length <= 450000) {
+          newDocs.push({
+            name: file.name.slice(0, 128),
+            fileType: 'application/pdf',
+            dataUrl: pdfDataUrl
+          });
+        }
+      }
+    }
+
+    if (newDocs.length > 0) {
+      setUploadedIdDocs(newDocs);
+      setIdFileName(newDocs.map(d => d.name).join(', '));
+      const updated = { ...userProfile, idDocumentUploaded: true };
+      setUserProfile(updated);
+      if (auth.currentUser) {
+        await setDoc(doc(db, 'users', auth.currentUser.uid), updated, { merge: true });
+      }
+    }
+  };
+
+  const handleRemoveIdDoc = (idx: number) => {
+    const next = uploadedIdDocs.filter((_, i) => i !== idx);
+    setUploadedIdDocs(next);
+    setIdFileName(next.map(d => d.name).join(', '));
+    setUserProfile(prev => ({ ...prev, idDocumentUploaded: next.length > 0 }));
+  };
+
+  const handleFinalVerificationSubmit = async () => {
+    const effectiveReferrerId = extractReferrerId(
+      userProfile.referredBy || manualReferralInput || invitedByUid || localStorage.getItem('osm_pending_referrer_uid') || ''
+    );
+    const validReferrerId = auth.currentUser && effectiveReferrerId && effectiveReferrerId !== auth.currentUser.uid
+      ? effectiveReferrerId
+      : '';
+
+    const updated: UserProfile = {
+      ...userProfile,
+      isVerified: true,
+      idDocumentUploaded: uploadedIdDocs.length > 0,
+      ...(validReferrerId ? { referredBy: validReferrerId } : {})
+    };
+    setUserProfile(updated);
+
+    if (auth.currentUser) {
+      try {
+        await setDoc(doc(db, 'users', auth.currentUser.uid), updated, { merge: true });
+      } catch (err) {
+        handleFirestoreError(err, OperationType.WRITE, `users/${auth.currentUser.uid}`);
+      }
+
+      // Attach referral face selfie & ID documents so the referrer can view full-screen and approve/reject
+      if (validReferrerId && uploadedIdDocs.length > 0) {
+        let attachedSelfie = tempSelfie || updated.selfieUrl || '';
+        if (attachedSelfie.length > 340000) {
+          attachedSelfie = await compressImageDataUrl(attachedSelfie, 420, 0.7);
+        }
+        const safeSelfie = attachedSelfie || 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+        const referralPayload: Omit<ReferralJoin, 'id'> = {
+          referrerId: validReferrerId,
+          referredUserId: auth.currentUser.uid,
+          referredName: `${updated.name} ${updated.surname}`.trim() || (updated.email ? updated.email.split('@')[0] : 'New Referral'),
+          referredEmail: (updated.email || auth.currentUser.email || 'unknown@user').slice(0, 128),
+          referredLocation: (updated.location || '').slice(0, 256),
+          referredContact: (updated.contact || '').slice(0, 64),
+          selfieUrl: safeSelfie,
+          idDocuments: uploadedIdDocs.slice(0, 3),
+          status: 'pending',
+          rejectionReason: '',
+          createdAt: new Date().toISOString()
+        };
+        try {
+          await setDoc(doc(db, 'referrals', auth.currentUser.uid), referralPayload);
+          localStorage.removeItem('osm_pending_referrer_uid');
+        } catch (err) {
+          handleFirestoreError(err, OperationType.WRITE, `referrals/${auth.currentUser.uid}`);
+        }
+      }
+    }
+
+    setAuthStep('verified_profile');
+    setProfileForm(updated);
+    setSuccessMessage(
+      validReferrerId
+        ? 'Verification complete! Your face selfie and ID documents have been submitted to your referrer for approval.'
+        : 'Verification complete! Congratulations on setting up your verified profile.'
+    );
+    setSuccessModalOpen(true);
+  };
+
+  // Initialize Map once when GiGs tab becomes active (attach zoomend for marker scaling & separation)
+  useEffect(() => {
+    if (activeTab !== 'gigs') return;
+
+    const timer = setTimeout(() => {
+      if (!mapContainerRef.current) return;
+
+      const initialCenter = userLatLng && isFinite(userLatLng[0]) && isFinite(userLatLng[1])
+        ? userLatLng
+        : defaultCenter;
+
+      if (!mapInstanceRef.current) {
+        const focusCenter = pendingMapFocusRef.current && isFinite(pendingMapFocusRef.current[0]) && isFinite(pendingMapFocusRef.current[1])
+          ? pendingMapFocusRef.current
+          : initialCenter;
+        const map = L.map(mapContainerRef.current, {
+          zoomControl: false,
+          attributionControl: false,
+        }).setView(focusCenter, pendingMapFocusRef.current ? 16 : defaultZoom);
+        pendingMapFocusRef.current = null;
+
+        const tileUrl = isSatellite
+          ? 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}'
+          : 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png';
+
+        const tileLayer = L.tileLayer(tileUrl, {
+          maxZoom: 19,
+          subdomains: ['a', 'b', 'c'],
+        }).addTo(map);
+
+        map.on('zoomend', () => {
+          updateAllMapMarkersRef.current();
+        });
+
+        tileLayerRef.current = tileLayer;
+        mapInstanceRef.current = map;
+      } else {
+        mapInstanceRef.current.invalidateSize();
+        const focusTarget = pendingMapFocusRef.current;
+        if (focusTarget && isFinite(focusTarget[0]) && isFinite(focusTarget[1])) {
+          pendingMapFocusRef.current = null;
+          try {
+            mapInstanceRef.current.setView(focusTarget, 16);
+          } catch {}
+        }
+      }
+
+      updateAllMapMarkersRef.current();
+    }, 100);
+
+    return () => clearTimeout(timer);
+  }, [activeTab]);
+
+  useEffect(() => {
+    if (activeTab !== 'gigs') return;
+    const timer = setTimeout(() => {
+      updateAllMapMarkersRef.current();
+    }, 90);
+    return () => clearTimeout(timer);
+  }, [activeTab, services, marketListings, userLatLng, nearbyMilesRadius, searchedAreaFilter, userCountryCode]);
+
+  // Auto-advance slideshow for Market item pins on the map AND the focused map slideshow preview card
+  useEffect(() => {
+    if (activeTab !== 'gigs') return;
+    const tickRef = { count: 0 };
+    const interval = setInterval(() => {
+      tickRef.count += 1;
+      setMapSlideIndex(prev => prev + 1);
+      marketListings.forEach(item => {
+        if (item.type !== 'market' || !item.images || item.images.length <= 1) return;
+        const total = Math.min(4, item.images.length);
+        const activeIdx = tickRef.count % total;
+        const slideImgs = document.querySelectorAll(`.market-map-slide-${item.id}`);
+        slideImgs.forEach((el, idx) => {
+          (el as HTMLElement).style.opacity = idx === activeIdx ? '1' : '0';
+        });
+        const badgeEl = document.querySelector(`.market-map-badge-${item.id}`);
+        if (badgeEl) {
+          badgeEl.textContent = `${activeIdx + 1}/${total}`;
+        }
+      });
+    }, 2200);
+    return () => clearInterval(interval);
+  }, [activeTab, marketListings]);
+
+  // Auto-advance slideshow in the Market Item Full Board Modal
+  useEffect(() => {
+    setBoardSlideIndex(0);
+  }, [selectedMarketListing?.id]);
+
+  useEffect(() => {
+    if (!selectedMarketListing?.images || selectedMarketListing.images.length <= 1) return;
+    const total = Math.min(4, selectedMarketListing.images.length);
+    const interval = setInterval(() => {
+      setBoardSlideIndex(prev => (prev + 1) % total);
+    }, 3000);
+    return () => clearInterval(interval);
+  }, [selectedMarketListing?.id, selectedMarketListing?.images?.length]);
+
+  // Helper: Check if a listing/service matches a searched location by distance OR name
+  const matchesSearchedArea = (
+    lat: number,
+    lng: number,
+    locationText: string,
+    area: { lat: number; lng: number; shortName: string; fullName: string }
+  ): boolean => {
+    if (isFinite(lat) && isFinite(lng)) {
+      const dist = calculateDistanceMiles(area.lat, area.lng, lat, lng);
+      if (dist <= nearbyMilesRadius) return true;
+    }
+    const locLower = (locationText || '').toLowerCase();
+    const shortLower = area.shortName.toLowerCase();
+    if (shortLower && locLower.includes(shortLower)) return true;
+    const parts = area.fullName
+      .split(',')
+      .map(p => p.trim().toLowerCase())
+      .filter(p => p.length >= 3)
+      .slice(0, 2);
+    return parts.some(p => locLower.includes(p));
+  };
+
+  // Unified Map Marker Layout: scales smaller on zoom-out, filters nearby services by user miles,
+  // and runs pixel-space collision separation so services & market items NEVER touch each other.
+  const updateAllMapMarkers = () => {
+    if (!mapInstanceRef.current) return;
+    const map = mapInstanceRef.current;
+
+    Object.values(serviceMarkersRef.current).forEach(m => m.remove());
+    serviceMarkersRef.current = {};
+    Object.values(marketMarkersRef.current).forEach(m => m.remove());
+    marketMarkersRef.current = {};
+
+    const currentZoom = map.getZoom();
+    const scale = getMarkerScaleForZoom(currentZoom);
+
+    // 1. Filter online services nearby user location (or searched location if user opted in)
+    const activeServiceCenter: [number, number] | null = searchedAreaFilter
+      ? [searchedAreaFilter.lat, searchedAreaFilter.lng]
+      : userLatLng;
+
+    const visibleServices = services.filter(service => {
+      if (service.isOnline === false) return false;
+      const sLat = Number(service.lat);
+      const sLng = Number(service.lng);
+      if (!isFinite(sLat) || !isFinite(sLng)) return false;
+
+      if (searchedAreaFilter) {
+        return matchesSearchedArea(sLat, sLng, service.location, searchedAreaFilter);
+      }
+      if (activeServiceCenter && isFinite(activeServiceCenter[0]) && isFinite(activeServiceCenter[1])) {
+        const distMiles = calculateDistanceMiles(activeServiceCenter[0], activeServiceCenter[1], sLat, sLng);
+        return distMiles <= nearbyMilesRadius;
+      }
+      return true;
+    });
+
+    // 2. Filter market items (filter to searched location when area filter is active)
+    const visibleMarketItems = marketListings.filter(item => {
+      if (item.type !== 'market') return false;
+      const mLat = Number(item.lat);
+      const mLng = Number(item.lng);
+      if (!isFinite(mLat) || !isFinite(mLng)) return false;
+
+      if (searchedAreaFilter) {
+        return matchesSearchedArea(mLat, mLng, item.location, searchedAreaFilter);
+      }
+      return true;
+    });
+
+    type LayoutNode = {
+      kind: 'service' | 'market';
+      id: string;
+      x: number;
+      y: number;
+      radius: number;
+      service?: ServiceItem;
+      item?: MarketListing;
+    };
+
+    const nodes: LayoutNode[] = [];
+    const svcWidth = Math.max(18, Math.round(50 * scale));
+    const svcHeight = Math.max(22, Math.round(58 * scale));
+    const mktWidth = Math.max(20, Math.round(52 * scale));
+    const mktHeight = Math.max(24, Math.round(60 * scale));
+    const svcRadius = Math.max(svcWidth, svcHeight) * 0.54;
+    const mktRadius = Math.max(mktWidth, mktHeight) * 0.54;
+
+    try {
+      visibleServices.forEach((service) => {
+        const pt = map.latLngToLayerPoint([Number(service.lat), Number(service.lng)]);
+        nodes.push({
+          kind: 'service',
+          id: service.id,
+          x: pt.x,
+          y: pt.y,
+          radius: svcRadius,
+          service,
+        });
+      });
+
+      visibleMarketItems.forEach((item) => {
+        const pt = map.latLngToLayerPoint([Number(item.lat), Number(item.lng)]);
+        nodes.push({
+          kind: 'market',
+          id: item.id,
+          x: pt.x,
+          y: pt.y,
+          radius: mktRadius,
+          item,
+        });
+      });
+
+      const userPt = userLatLng && isFinite(userLatLng[0]) && isFinite(userLatLng[1])
+        ? map.latLngToLayerPoint(userLatLng)
+        : null;
+      const userAvoidRadius = 24;
+      const minGapPx = Math.max(6, Math.round(10 * scale));
+
+      // Seed tiny deterministic spiral offsets for exact-duplicate coordinates so repulsion resolves cleanly
+      for (let i = 0; i < nodes.length; i++) {
+        for (let j = i + 1; j < nodes.length; j++) {
+          const dx = nodes[j].x - nodes[i].x;
+          const dy = nodes[j].y - nodes[i].y;
+          if (Math.hypot(dx, dy) < 1) {
+            const angle = (j * 2.39996) % (Math.PI * 2);
+            nodes[j].x += Math.cos(angle) * 4;
+            nodes[j].y += Math.sin(angle) * 4;
+          }
+        }
+      }
+
+      // Iterative collision separation in screen pixels so NO two markers touch
+      const iterations = 28;
+      for (let iter = 0; iter < iterations; iter++) {
+        let moved = false;
+        for (let i = 0; i < nodes.length; i++) {
+          for (let j = i + 1; j < nodes.length; j++) {
+            const a = nodes[i];
+            const b = nodes[j];
+            let dx = b.x - a.x;
+            let dy = b.y - a.y;
+            let dist = Math.hypot(dx, dy);
+            const requiredDist = a.radius + b.radius + minGapPx;
+            if (dist < requiredDist) {
+              if (dist < 0.01) {
+                const angle = ((i + 1) * 1.9 + j * 2.3) % (Math.PI * 2);
+                dx = Math.cos(angle);
+                dy = Math.sin(angle);
+                dist = 1;
+              }
+              const overlap = (requiredDist - dist) * 0.55;
+              const ux = dx / dist;
+              const uy = dy / dist;
+              a.x -= ux * overlap;
+              a.y -= uy * overlap;
+              b.x += ux * overlap;
+              b.y += uy * overlap;
+              moved = true;
+            }
+          }
+
+          if (userPt) {
+            const a = nodes[i];
+            let dx = a.x - userPt.x;
+            let dy = a.y - userPt.y;
+            let dist = Math.hypot(dx, dy);
+            const requiredUserDist = a.radius + userAvoidRadius + minGapPx;
+            if (dist < requiredUserDist) {
+              if (dist < 0.01) {
+                const angle = (i * 2.39996) % (Math.PI * 2);
+                dx = Math.cos(angle);
+                dy = Math.sin(angle);
+                dist = 1;
+              }
+              const push = requiredUserDist - dist;
+              a.x += (dx / dist) * push;
+              a.y += (dy / dist) * push;
+              moved = true;
+            }
+          }
+        }
+        if (!moved) break;
+      }
+    } catch {
+      // Fallback if map pane is not yet mounted
+    }
+
+    // 3. Render scaled, non-touching markers
+    nodes.forEach((node) => {
+      let resolvedLatLng: L.LatLng;
+      try {
+        resolvedLatLng = map.layerPointToLatLng(L.point(node.x, node.y));
+      } catch {
+        const fallbackLat = node.kind === 'service' ? Number(node.service?.lat) : Number(node.item?.lat);
+        const fallbackLng = node.kind === 'service' ? Number(node.service?.lng) : Number(node.item?.lng);
+        resolvedLatLng = L.latLng(fallbackLat, fallbackLng);
+      }
+
+      if (node.kind === 'service' && node.service) {
+        const service = node.service;
+        const innerImg = Math.max(14, Math.round(44 * scale));
+        const borderW = Math.max(1.5, Number((2.5 * scale).toFixed(1)));
+        const dotSize = Math.max(6, Math.round(12 * scale));
+        const arrowSide = Math.max(3, Math.round(6 * scale));
+        const arrowTop = Math.max(4, Math.round(8 * scale));
+        const fontPx = Math.max(8, Math.round(15 * scale));
+        const serviceInitials = service.name ? service.name.split(' ').map(n => n[0]).join('').substring(0, 2).toUpperCase() : 'SR';
+        const avatarHtml = service.providerLogo
+          ? `<img src="${service.providerLogo}" style="width: ${innerImg}px; height: ${innerImg}px; border-radius: 50%; object-fit: cover; display: block;" />`
+          : `<div style="width: ${innerImg}px; height: ${innerImg}px; border-radius: 50%; background: linear-gradient(135deg, #2563eb, #1e40af); color: #ffffff; display: flex; align-items: center; justify-content: center; font-size: ${fontPx}px; font-weight: 800;">${serviceInitials}</div>`;
+
+        const serviceIcon = L.divIcon({
+          className: 'custom-service-logo-marker',
+          html: `
+            <div style="position: relative; width: ${svcWidth}px; height: ${svcHeight}px; display: flex; flex-direction: column; align-items: center; cursor: pointer;">
+              <div style="width: ${svcWidth}px; height: ${svcWidth}px; border-radius: 50%; padding: ${Math.max(1, Math.round(2 * scale))}px; background: #ffffff; border: ${borderW}px solid #2563eb; box-shadow: 0 4px 12px rgba(15, 23, 42, 0.42); display: flex; align-items: center; justify-content: center; overflow: hidden; box-sizing: border-box;">
+                ${avatarHtml}
+              </div>
+              <div style="position: absolute; top: 0px; right: 0px; width: ${dotSize}px; height: ${dotSize}px; border-radius: 50%; background-color: #16a34a; border: ${Math.max(1, Math.round(2 * scale))}px solid #ffffff; box-shadow: 0 1px 4px rgba(0,0,0,0.3);"></div>
+              <div style="width: 0; height: 0; border-left: ${arrowSide}px solid transparent; border-right: ${arrowSide}px solid transparent; border-top: ${arrowTop}px solid #2563eb; margin-top: -1px;"></div>
+            </div>
+          `,
+          iconSize: [svcWidth, svcHeight],
+          iconAnchor: [Math.round(svcWidth / 2), svcHeight],
+        });
+
+        const marker = L.marker(resolvedLatLng, { icon: serviceIcon }).addTo(map);
+        marker.bindTooltip(`${service.name} • ${service.trade}`, {
+          direction: 'top',
+          offset: [0, -svcHeight + 2],
+        });
+        marker.on('click', () => {
+          playClickSound();
+          setSelectedServiceProfile(service);
+        });
+        serviceMarkersRef.current[service.id] = marker;
+      } else if (node.kind === 'market' && node.item) {
+        const item = node.item;
+        const innerSize = Math.max(16, Math.round(46 * scale));
+        const outerRadius = Math.max(5, Math.round(14 * scale));
+        const innerRadius = Math.max(4, Math.round(10 * scale));
+        const borderW = Math.max(1.5, Number((2.5 * scale).toFixed(1)));
+        const arrowSide = Math.max(3, Math.round(6 * scale));
+        const arrowTop = Math.max(4, Math.round(8 * scale));
+        const showCounterBadge = scale >= 0.65;
+        const imgs = (item.images || []).slice(0, 4);
+        const thumbHtml = imgs.length > 0
+          ? `
+            <div style="position: relative; width: ${innerSize}px; height: ${innerSize}px; border-radius: ${innerRadius}px; overflow: hidden;">
+              ${imgs.map((src, idx) => `
+                <img
+                  src="${src}"
+                  class="market-map-slide-${item.id}"
+                  style="position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; opacity: ${idx === 0 ? 1 : 0}; transition: opacity 0.45s ease;"
+                />
+              `).join('')}
+              ${imgs.length > 1 && showCounterBadge ? `<span class="market-map-badge-${item.id}" style="position: absolute; bottom: 2px; right: 2px; background: rgba(15, 23, 42, 0.8); color: #ffffff; font-size: ${Math.max(7, Math.round(9 * scale))}px; font-weight: 800; line-height: 1; padding: 2px 3px; border-radius: 4px; z-index: 2;">1/${imgs.length}</span>` : ''}
+            </div>
+          `
+          : `<div style="width: ${innerSize}px; height: ${innerSize}px; border-radius: ${innerRadius}px; background: linear-gradient(135deg, #059669, #047857); color: #ffffff; display: flex; align-items: center; justify-content: center; font-size: ${Math.max(10, Math.round(20 * scale))}px; font-weight: 800;">🛍️</div>`;
+
+        const marketIcon = L.divIcon({
+          className: 'custom-market-item-marker',
+          html: `
+            <div style="position: relative; width: ${mktWidth}px; height: ${mktHeight}px; display: flex; flex-direction: column; align-items: center; cursor: pointer;">
+              <div style="width: ${mktWidth}px; height: ${mktWidth}px; border-radius: ${outerRadius}px; padding: ${Math.max(1, Math.round(2 * scale))}px; background: #ffffff; border: ${borderW}px solid #059669; box-shadow: 0 4px 12px rgba(5, 150, 105, 0.42); display: flex; align-items: center; justify-content: center; overflow: hidden; box-sizing: border-box;">
+                ${thumbHtml}
+              </div>
+              <div style="width: 0; height: 0; border-left: ${arrowSide}px solid transparent; border-right: ${arrowSide}px solid transparent; border-top: ${arrowTop}px solid #059669; margin-top: -1px;"></div>
+            </div>
+          `,
+          iconSize: [mktWidth, mktHeight],
+          iconAnchor: [Math.round(mktWidth / 2), mktHeight],
+        });
+
+        const marker = L.marker(resolvedLatLng, { icon: marketIcon }).addTo(map);
+        const formattedTooltipPrice = formatPriceWithCurrencySymbol(item.priceOrReward, activeCurrency, item.currencyCode);
+        marker.bindTooltip(`${item.title}${formattedTooltipPrice ? ` • ${formattedTooltipPrice}` : ''}`, {
+          direction: 'top',
+          offset: [0, -mktHeight + 2],
+        });
+        marker.on('click', () => {
+          playClickSound();
+          setMapSlideIndex(0);
+          setFocusedMapMarketItem(item);
+          setSelectedMarketListing(item);
+        });
+        marketMarkersRef.current[item.id] = marker;
+      }
+    });
+  };
+
+  updateAllMapMarkersRef.current = updateAllMapMarkers;
+
+  // Switch between Standard OSM and Free Esri Satellite Tiles
+  useEffect(() => {
+    if (!mapInstanceRef.current) return;
+    const map = mapInstanceRef.current;
+
+    if (tileLayerRef.current) {
+      map.removeLayer(tileLayerRef.current);
+    }
+
+    const tileUrl = isSatellite
+      ? 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}'
+      : 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png';
+
+    const newLayer = L.tileLayer(tileUrl, {
+      maxZoom: 19,
+      subdomains: ['a', 'b', 'c'],
+    }).addTo(map);
+
+    tileLayerRef.current = newLayer;
+  }, [isSatellite]);
+
+  // Update user marker icon whenever selfie or name changes
+  useEffect(() => {
+    if (markerRef.current && userLatLng && isFinite(userLatLng[0]) && isFinite(userLatLng[1])) {
+      const avatarHtml = userProfile.selfieUrl
+        ? `<img src="${userProfile.selfieUrl}" style="width: 36px; height: 36px; border-radius: 50%; object-fit: cover; border: 2px solid white;" />`
+        : `<div style="width: 36px; height: 36px; background-color: #2563eb; color: white; border: 2px solid #ffffff; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-weight: bold; font-size: 13px;">${initials}</div>`;
+
+      const customIcon = L.divIcon({
+        className: 'custom-user-location-marker',
+        html: `
+          <div style="position: relative; display: flex; align-items: center; justify-content: center; width: 44px; height: 44px;">
+            <div style="position: absolute; width: 48px; height: 48px; background-color: #3b82f6; border-radius: 50%; opacity: 0.3; animation: ping 1.5s cubic-bezier(0, 0, 0.2, 1) infinite;"></div>
+            ${avatarHtml}
+          </div>
+        `,
+        iconSize: [48, 48],
+        iconAnchor: [24, 24],
+      });
+      markerRef.current.setIcon(customIcon);
+      markerRef.current.bindPopup(`<b>Your Location (${userProfile.name} ${userProfile.surname})</b>`);
+    }
+  }, [userProfile.selfieUrl, userProfile.name, userProfile.surname, initials, userLatLng]);
+
+  // Geolocation tracking with user's face selfie logo on map marker
+  useEffect(() => {
+    if (!navigator.geolocation) return;
+
+    const updateMapMarker = (lat: number, lng: number, accuracy: number, panTo = false) => {
+      if (!isFinite(lat) || !isFinite(lng)) return;
+      const latLng: [number, number] = [lat, lng];
+      setUserLatLng(latLng);
+
+      if (!mapInstanceRef.current) return;
+      const map = mapInstanceRef.current;
+      const currentProfile = userProfileRef.current;
+      const currentInitials = currentProfile.name && currentProfile.surname
+        ? `${currentProfile.name[0]}${currentProfile.surname[0]}`.toUpperCase()
+        : 'OM';
+
+      const avatarHtml = currentProfile.selfieUrl
+        ? `<img src="${currentProfile.selfieUrl}" style="width: 36px; height: 36px; border-radius: 50%; object-fit: cover; border: 2px solid white;" />`
+        : `<div style="width: 36px; height: 36px; background-color: #2563eb; color: white; border: 2px solid #ffffff; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-weight: bold; font-size: 13px;">${currentInitials}</div>`;
+
+      const customIcon = L.divIcon({
+        className: 'custom-user-location-marker',
+        html: `
+          <div style="position: relative; display: flex; align-items: center; justify-content: center; width: 44px; height: 44px;">
+            <div style="position: absolute; width: 48px; height: 48px; background-color: #3b82f6; border-radius: 50%; opacity: 0.3; animation: ping 1.5s cubic-bezier(0, 0, 0.2, 1) infinite;"></div>
+            ${avatarHtml}
+          </div>
+        `,
+        iconSize: [48, 48],
+        iconAnchor: [24, 24],
+      });
+
+      if (markerRef.current) {
+        markerRef.current.setIcon(customIcon);
+        markerRef.current.setLatLng(latLng);
+      } else {
+        const marker = L.marker(latLng, { icon: customIcon }).addTo(map);
+        marker.bindPopup(`<b>Your Location (${currentProfile.name} ${currentProfile.surname})</b>`);
+        markerRef.current = marker;
+      }
+
+      const validAccuracy = isFinite(accuracy) && accuracy > 0 ? accuracy : 25;
+      if (accuracyCircleRef.current) {
+        accuracyCircleRef.current.setLatLng(latLng);
+        accuracyCircleRef.current.setRadius(validAccuracy);
+      } else {
+        const circle = L.circle(latLng, {
+          radius: validAccuracy,
+          color: '#3b82f6',
+          fillColor: '#3b82f6',
+          fillOpacity: 0.15,
+          weight: 1,
+        }).addTo(map);
+        accuracyCircleRef.current = circle;
+      }
+
+      if (panTo && activeTabRef.current === 'gigs') {
+        try {
+          const size = map.getSize();
+          if (size && size.x > 50 && size.y > 50) {
+            map.flyTo(latLng, 16, { animate: true, duration: 1.5 });
+          } else {
+            map.setView(latLng, 16);
+          }
+        } catch {
+          try {
+            map.setView(latLng, 16);
+          } catch {}
+        }
+      }
+    };
+
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        const lat = pos.coords.latitude;
+        const lng = pos.coords.longitude;
+        if (isFinite(lat) && isFinite(lng)) {
+          updateMapMarker(lat, lng, pos.coords.accuracy, true);
+          if (!hasReverseGeocodedGpsRef.current && localStorage.getItem('osm_currency_manual') !== 'true') {
+            hasReverseGeocodedGpsRef.current = true;
+            fetch(`https://nominatim.openstreetmap.org/reverse?format=json&lat=${lat}&lon=${lng}&addressdetails=1`)
+              .then(res => res.json())
+              .then(data => {
+                const cCode = data?.address?.country_code;
+                const cName = data?.address?.country;
+                if (cCode) {
+                  applyDetectedCountry(cCode, cName, false);
+                }
+              })
+              .catch(() => {});
+          }
+        }
+      },
+      (err) => {
+        console.warn('Geolocation error:', err.message);
+      },
+      { enableHighAccuracy: true, timeout: 15000, maximumAge: 10000 }
+    );
+
+    const watchId = navigator.geolocation.watchPosition(
+      (pos) => {
+        const lat = pos.coords.latitude;
+        const lng = pos.coords.longitude;
+        if (isFinite(lat) && isFinite(lng)) {
+          updateMapMarker(lat, lng, pos.coords.accuracy, false);
+        }
+      },
+      (err) => {
+        console.warn('Watch position error:', err.message);
+      },
+      { enableHighAccuracy: true, timeout: 10000, maximumAge: 5000 }
+    );
+
+    return () => {
+      navigator.geolocation.clearWatch(watchId);
+    };
+  }, []);
+
+  // Search location via Nominatim (Free OpenStreetMap Geocoding API)
+  const handleSearchSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!searchQuery.trim() || !mapInstanceRef.current) return;
+
+    setIsSearching(true);
+    try {
+      const res = await fetch(`https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(searchQuery)}`);
+      const data = await res.json();
+
+      if (data && data.length > 0) {
+        const { lat, lon, display_name } = data[0];
+        const latVal = parseFloat(lat);
+        const lonVal = parseFloat(lon);
+        if (isFinite(latVal) && isFinite(lonVal)) {
+          const latLng: [number, number] = [latVal, lonVal];
+
+          if (searchAreaMarkerRef.current && mapInstanceRef.current) {
+            try { mapInstanceRef.current.removeLayer(searchAreaMarkerRef.current); } catch {}
+            searchAreaMarkerRef.current = null;
+          }
+
+          try {
+            const size = mapInstanceRef.current.getSize();
+            if (size && size.x > 50 && size.y > 50) {
+              mapInstanceRef.current.flyTo(latLng, 14, { animate: true, duration: 1.3 });
+            } else {
+              mapInstanceRef.current.setView(latLng, 14);
+            }
+          } catch {
+            mapInstanceRef.current.setView(latLng, 14);
+          }
+
+          const searchMarker = L.marker(latLng).addTo(mapInstanceRef.current);
+          searchMarker.bindPopup(`<b>${display_name}</b>`).openPopup();
+          searchAreaMarkerRef.current = searchMarker;
+          setSearchOpen(false);
+
+          const shortName = display_name.split(',')[0].trim() || searchQuery.trim();
+          setSearchedLocationPrompt({
+            lat: latVal,
+            lng: lonVal,
+            shortName,
+            fullName: display_name
+          });
+        } else {
+          alert('Location coordinates invalid.');
+        }
+      } else {
+        alert('Location not found. Please try another search term.');
+      }
+    } catch (err) {
+      console.error('Search error:', err);
+      alert('Failed to search location. Please check your network.');
+    } finally {
+      setIsSearching(false);
+    }
+  };
+
+  const handleSeekersSearchSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!seekersQuery.trim()) return;
+    setIsSearchingSeekers(true);
+    setTimeout(() => {
+      setIsSearchingSeekers(false);
+    }, 400);
+  };
+
+  const handleCreateService = () => {
+    if (!userProfile.isVerified) {
+      setActiveTab('profile');
+      alert('Please complete sign-in and face selfie verification first.');
+      return;
+    }
+    if (myReferralRecord?.status === 'frozen') {
+      alert(`Your referral account is currently frozen${myReferralRecord.frozenReason ? `: ${myReferralRecord.frozenReason}` : '. Please contact your referrer.'}`);
+      return;
+    }
+    setEditingService(null);
+    setTrade('Construction');
+    setProviderName(userProfile.name && userProfile.surname ? `${userProfile.name} ${userProfile.surname}` : '');
+    setServiceDescription('');
+    setLocationInput(userProfile.location || '');
+    setContactInfo(userProfile.contact || '');
+    setLocationSuggestions([]);
+    setCreateModalOpen(true);
+  };
+
+  const handleOpenEditService = (service: ServiceItem) => {
+    setEditingService(service);
+    setTrade(service.trade || 'Construction');
+    setProviderName(service.name || '');
+    setServiceDescription(service.description || '');
+    setLocationInput(service.location || '');
+    setContactInfo(service.contact || '');
+    setLocationSuggestions([]);
+    setCreateModalOpen(true);
+  };
+
+  const handleLocationInputChange = async (val: string) => {
+    setLocationInput(val);
+    if (val.length < 3) {
+      setLocationSuggestions([]);
+      return;
+    }
+    try {
+      const res = await fetch(`https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(val)}`);
+      const data = await res.json();
+      if (data && data.length > 0) {
+        setLocationSuggestions(data.slice(0, 5));
+      }
+    } catch (err) {
+      console.error('Suggestion error:', err);
+    }
+  };
+
+  const handleProfileLocationInputChange = async (val: string) => {
+    setProfileForm(prev => ({ ...prev, location: val }));
+    if (val.length < 3) {
+      setProfileLocationSuggestions([]);
+      return;
+    }
+    try {
+      const res = await fetch(`https://nominatim.openstreetmap.org/search?format=json&addressdetails=1&q=${encodeURIComponent(val)}`);
+      const data = await res.json();
+      if (data && data.length > 0) {
+        setProfileLocationSuggestions(data.slice(0, 5));
+      }
+    } catch (err) {
+      console.error('Suggestion error:', err);
+    }
+  };
+
+  // Auto-set location automatically in profile feature via GPS & Reverse Geocoding
+  const handleAutoDetectLocation = () => {
+    if (!navigator.geolocation) {
+      alert('Geolocation is not supported by your browser.');
+      return;
+    }
+
+    setIsAutoDetecting(true);
+    navigator.geolocation.getCurrentPosition(
+      async (pos) => {
+        const { latitude, longitude } = pos.coords;
+        try {
+          const res = await fetch(`https://nominatim.openstreetmap.org/reverse?format=json&lat=${latitude}&lon=${longitude}&addressdetails=1`);
+          const data = await res.json();
+          if (data?.address?.country_code && localStorage.getItem('osm_currency_manual') !== 'true') {
+            applyDetectedCountry(data.address.country_code, data.address.country, false);
+          }
+          if (data && data.display_name) {
+            setProfileForm(prev => ({
+              ...prev,
+              location: data.display_name,
+              ...(data?.address?.country_code ? { countryCode: String(data.address.country_code).toUpperCase(), countryName: data.address.country || '' } : {})
+            }));
+          } else {
+            setProfileForm(prev => ({ ...prev, location: `${latitude.toFixed(4)}, ${longitude.toFixed(4)}` }));
+          }
+        } catch (err) {
+          console.error('Reverse geocode error:', err);
+          setProfileForm(prev => ({ ...prev, location: `${latitude.toFixed(4)}, ${longitude.toFixed(4)}` }));
+        } finally {
+          setIsAutoDetecting(false);
+        }
+      },
+      (err) => {
+        console.error(err);
+        alert('Unable to retrieve your location.');
+        setIsAutoDetecting(false);
+      },
+      { enableHighAccuracy: true }
+    );
+  };
+
+  const handleSaveProfile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!profileForm.name.trim() || !profileForm.surname.trim() || !profileForm.location.trim()) {
+      alert('Please fill in name, surname, and choose a location.');
+      return;
+    }
+
+    const guessedCode = profileForm.countryCode || extractCountryCodeFromLocationText(profileForm.location);
+    const resolvedCurrency = guessedCode ? getCurrencyForCountryCode(guessedCode, profileForm.countryName) : activeCurrency;
+    const lockedProfile: UserProfile = {
+      ...profileForm,
+      countryCode: resolvedCurrency.countryCode,
+      countryName: resolvedCurrency.countryName,
+      currencyCode: resolvedCurrency.code,
+      isLocked: true
+    };
+    setUserProfile(lockedProfile);
+    if (guessedCode && localStorage.getItem('osm_currency_manual') !== 'true') {
+      applyDetectedCountry(resolvedCurrency.countryCode, resolvedCurrency.countryName, false);
+    }
+    if (auth.currentUser) {
+      await setDoc(doc(db, 'users', auth.currentUser.uid), lockedProfile, { merge: true });
+      // Also keep any existing referral submission updated with full name, location, and contact
+      if (myReferralRecord) {
+        try {
+          await updateDoc(doc(db, 'referrals', auth.currentUser.uid), {
+            referredName: `${lockedProfile.name} ${lockedProfile.surname}`.trim().slice(0, 128),
+            referredLocation: lockedProfile.location.trim().slice(0, 256),
+            referredContact: lockedProfile.contact.trim().slice(0, 64)
+          });
+        } catch (err) {
+          console.warn('Could not sync profile details to referral doc:', err);
+        }
+      }
+    }
+    setSuccessMessage('Your profile has been successfully saved and locked!');
+    setSuccessModalOpen(true);
+  };
+
+  const handleCreateServiceSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!providerName.trim() || !serviceDescription.trim() || !locationInput.trim() || !contactInfo.trim()) {
+      alert('Please fill in all required fields, including a service description.');
+      return;
+    }
+
+    setIsCreating(true);
+
+    let lat = editingService ? editingService.lat : defaultCenter[0];
+    let lng = editingService ? editingService.lng : defaultCenter[1];
+
+    const shouldGeocode = !editingService || locationInput.trim() !== editingService.location;
+    if (shouldGeocode) {
+      try {
+        const res = await fetch(`https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(locationInput)}`);
+        const data = await res.json();
+        if (data && data.length > 0) {
+          const parsedLat = parseFloat(data[0].lat);
+          const parsedLng = parseFloat(data[0].lon);
+          if (isFinite(parsedLat) && isFinite(parsedLng)) {
+            lat = parsedLat;
+            lng = parsedLng;
+          }
+        }
+      } catch (err) {
+        console.error('Geocoding error:', err);
+      }
+    }
+
+    if (editingService) {
+      try {
+        await updateDoc(doc(db, 'services', editingService.id), {
+          trade,
+          name: providerName.trim(),
+          description: serviceDescription.trim(),
+          location: locationInput.trim(),
+          contact: contactInfo.trim(),
+          lat,
+          lng
+        });
+        setSuccessMessage('Your service has been updated!');
+      } catch (err) {
+        console.warn('Update service error:', err);
+        alert('Could not update this service. Please make sure you are signed in as its owner.');
+        setIsCreating(false);
+        return;
+      }
+    } else {
+      const newService = {
+        trade,
+        name: providerName.trim(),
+        description: serviceDescription.trim(),
+        location: locationInput.trim(),
+        contact: contactInfo.trim(),
+        lat,
+        lng,
+        isOnline: true,
+        manuallyOffline: false,
+        rating: '5.0',
+        ratingCount: 0,
+        ratingTotal: 0,
+        completedGigs: 0,
+        providerLogo: userProfile.selfieUrl || undefined,
+        userId: auth.currentUser ? auth.currentUser.uid : 'anonymous',
+        createdAt: new Date().toISOString()
+      };
+      await addDoc(collection(db, 'services'), newService);
+      setSuccessMessage('Your service has been successfully created, set online, and pinned to the map and Seekers feed!');
+    }
+
+    setIsCreating(false);
+    setCreateModalOpen(false);
+    setEditingService(null);
+
+    setProviderName('');
+    setServiceDescription('');
+    setLocationInput('');
+    setContactInfo('');
+    setLocationSuggestions([]);
+
+    setSuccessModalOpen(true);
+  };
+
+  const handleConfirmDeleteService = async () => {
+    if (!serviceToDelete) return;
+    setIsDeletingService(true);
+    try {
+      await deleteDoc(doc(db, 'services', serviceToDelete.id));
+      if (selectedServiceProfile?.id === serviceToDelete.id) {
+        setSelectedServiceProfile(null);
+      }
+      setServiceToDelete(null);
+      setSuccessMessage('Your service has been permanently deleted from the map and Seekers.');
+      setSuccessModalOpen(true);
+    } catch (err) {
+      console.warn('Delete service error:', err);
+      alert('Unable to delete this service. Only the creator can delete it.');
+    } finally {
+      setIsDeletingService(false);
+    }
+  };
+
+  const handleToggleServiceOnline = async (service: ServiceItem) => {
+    const activeUid = currentUid || auth.currentUser?.uid;
+    if (!activeUid || service.userId !== activeUid) return;
+    const isCurrentlyOnline = service.isOnline !== false;
+    const nextOnline = !isCurrentlyOnline;
+    try {
+      await updateDoc(doc(db, 'services', service.id), {
+        isOnline: nextOnline,
+        manuallyOffline: !nextOnline
+      });
+    } catch (err) {
+      console.warn('Toggle service status error:', err);
+    }
+  };
+
+  const handleSignOut = async () => {
+    try {
+      const uid = auth.currentUser?.uid || currentUid;
+      if (uid) {
+        try {
+          const userServicesSnap = await getDocs(
+            query(collection(db, 'services'), where('userId', '==', uid))
+          );
+          const offlinePromises: Promise<void>[] = [];
+          userServicesSnap.forEach((svcDoc) => {
+            offlinePromises.push(updateDoc(doc(db, 'services', svcDoc.id), { isOnline: false }));
+          });
+          if (offlinePromises.length > 0) {
+            await Promise.all(offlinePromises);
+          }
+        } catch (err) {
+          console.warn('Error setting services offline on logout:', err);
+        }
+      }
+
+      clearNavigationFromMap();
+      setIncomingHireRequest(null);
+      setActiveHireRequest(null);
+      setNavigationActive(false);
+      setWaitingForAccept(false);
+
+      await signOut(auth);
+      setUserProfile({
+        email: '',
+        name: '',
+        surname: '',
+        location: '',
+        contact: '',
+        selfieUrl: null,
+        idDocumentUploaded: false,
+        isVerified: false,
+        isLocked: false
+      });
+      setTempSelfie(null);
+      setIdFileName('');
+      setUploadedIdDocs([]);
+      setSelectedReferralReview(null);
+      setFocusedAttachment(null);
+      setAuthStep('signin');
+      setSuccessMessage('Successfully signed out. Your services are now offline.');
+      setSuccessModalOpen(true);
+    } catch (err) {
+      console.warn('Sign out error:', err);
+    }
+  };
+
+  const handleHireService = async (service: ServiceItem) => {
+    if (service.isOnline === false) {
+      alert('This service is currently offline and unavailable for hire.');
+      return;
+    }
+    if (!userProfile.isVerified) {
+      setActiveTab('profile');
+      alert('Please sign in and verify your profile with a face selfie first before hiring services.');
+      return;
+    }
+
+    setHiredService(service);
+    setWaitingForAccept(true);
+
+    const clientLocation: [number, number] = userLatLng && isFinite(userLatLng[0]) && isFinite(userLatLng[1])
+      ? userLatLng
+      : defaultCenter;
+
+    const userDestination = userProfile.location || service.location || 'Client Destination';
+
+    try {
+      const hireDoc = await addDoc(collection(db, 'hireRequests'), {
+        serviceId: service.id,
+        serviceName: service.name,
+        serviceTrade: service.trade,
+        serviceProviderId: service.userId || 'provider-generic',
+        serviceProviderLogo: service.providerLogo || '',
+        clientId: auth.currentUser ? auth.currentUser.uid : 'client-user',
+        clientName: `${userProfile.name} ${userProfile.surname}`.trim() || 'Client',
+        clientEmail: userProfile.email || '',
+        clientSelfieUrl: userProfile.selfieUrl || '',
+        clientLat: clientLocation[0],
+        clientLng: clientLocation[1],
+        destination: userDestination,
+        serviceLat: service.lat,
+        serviceLng: service.lng,
+        status: 'pending',
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString()
+      });
+
+      const requestObj: HireRequest = {
+        id: hireDoc.id,
+        serviceId: service.id,
+        serviceName: service.name,
+        serviceTrade: service.trade,
+        serviceProviderId: service.userId || 'provider-generic',
+        serviceProviderLogo: service.providerLogo,
+        clientId: auth.currentUser ? auth.currentUser.uid : 'client-user',
+        clientName: `${userProfile.name} ${userProfile.surname}`.trim() || 'Client',
+        clientEmail: userProfile.email || '',
+        clientSelfieUrl: userProfile.selfieUrl || undefined,
+        clientLat: clientLocation[0],
+        clientLng: clientLocation[1],
+        destination: userDestination,
+        serviceLat: service.lat,
+        serviceLng: service.lng,
+        status: 'pending',
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString()
+      };
+      setActiveHireRequest(requestObj);
+    } catch (err) {
+      console.warn('Error creating hire request in Firestore:', err);
+      // Fallback for offline / instant usage
+      const fallbackRequest: HireRequest = {
+        id: 'local-' + Date.now(),
+        serviceId: service.id,
+        serviceName: service.name,
+        serviceTrade: service.trade,
+        serviceProviderId: service.userId || 'provider-generic',
+        serviceProviderLogo: service.providerLogo,
+        clientId: auth.currentUser ? auth.currentUser.uid : 'client-user',
+        clientName: `${userProfile.name} ${userProfile.surname}`.trim() || 'Client',
+        clientEmail: userProfile.email || '',
+        clientSelfieUrl: userProfile.selfieUrl || undefined,
+        clientLat: clientLocation[0],
+        clientLng: clientLocation[1],
+        destination: userDestination,
+        serviceLat: service.lat,
+        serviceLng: service.lng,
+        status: 'pending',
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString()
+      };
+      setActiveHireRequest(fallbackRequest);
+    }
+  };
+
+  const handleServiceAcceptRequest = async (requestToAccept?: HireRequest) => {
+    const target = requestToAccept || activeHireRequest;
+    if (!target) return;
+
+    try {
+      await updateDoc(doc(db, 'hireRequests', target.id), {
+        status: 'accepted',
+        updatedAt: new Date().toISOString()
+      });
+    } catch (err) {
+      console.warn('Error updating request status:', err);
+    }
+
+    const updated = { ...target, status: 'accepted' as const };
+    setWaitingForAccept(false);
+    setActiveHireRequest(updated);
+    setIncomingHireRequest(null);
+    setNavigationActive(true);
+    setActiveTab('gigs');
+  };
+
+  const handleDeclineRequest = async (requestToDecline: HireRequest) => {
+    try {
+      await updateDoc(doc(db, 'hireRequests', requestToDecline.id), {
+        status: 'declined',
+        updatedAt: new Date().toISOString()
+      });
+    } catch (err) {
+      console.warn('Error declining request:', err);
+    }
+    setIncomingHireRequest(null);
+  };
+
+  const handleOpenCancelModal = () => {
+    const isClient = activeHireRequest?.clientId === auth.currentUser?.uid;
+    setSelectedCancelReason(isClient ? CLIENT_CANCEL_SUGGESTIONS[0] : SERVICE_CANCEL_SUGGESTIONS[0]);
+    setCustomCancelReason('');
+    setCancelModalOpen(true);
+  };
+
+  const handleConfirmCancelNavigation = async () => {
+    if (!activeHireRequest) {
+      setCancelModalOpen(false);
+      return;
+    }
+
+    const finalReason = customCancelReason.trim() || selectedCancelReason || 'No reason specified';
+    const isClient = activeHireRequest.clientId === auth.currentUser?.uid;
+
+    try {
+      await updateDoc(doc(db, 'hireRequests', activeHireRequest.id), {
+        status: 'cancelled',
+        cancelReason: finalReason,
+        cancelledBy: isClient ? 'user' : 'service',
+        updatedAt: new Date().toISOString()
+      });
+    } catch (err) {
+      console.warn('Error cancelling navigation in Firestore:', err);
+    }
+
+    setWaitingForAccept(false);
+    setNavigationActive(false);
+    clearNavigationFromMap();
+    setCancelModalOpen(false);
+
+    setCancellationAlert({
+      cancelledBy: 'You',
+      reason: finalReason
+    });
+    setActiveHireRequest(null);
+  };
+
+  const handleCompleteGigAndRate = async () => {
+    if (!activeHireRequest) return;
+
+    const ratingVal = selectedRating;
+    const commentVal = ratingFeedback.trim();
+    const serviceId = activeHireRequest.serviceId;
+    const isSelfDemo = activeHireRequest.serviceProviderId === (currentUid || auth.currentUser?.uid);
+
+    // 1. Update hire request
+    try {
+      await updateDoc(doc(db, 'hireRequests', activeHireRequest.id), {
+        status: 'completed',
+        rating: ratingVal,
+        ratingComment: commentVal,
+        serviceNotified: isSelfDemo ? true : false,
+        updatedAt: new Date().toISOString()
+      });
+    } catch (err) {
+      console.warn('Error completing hire request in Firestore:', err);
+    }
+
+    // 2. Update service rating in services collection so all users see it in Seekers
+    const targetService = services.find(s => s.id === serviceId);
+    let newAvgRating = ratingVal.toFixed(1);
+    if (targetService) {
+      const hasExistingRatings = (targetService.ratingCount || 0) > 0;
+      const currentCount = hasExistingRatings ? (targetService.ratingCount || 0) : 0;
+      const currentTotal = hasExistingRatings ? (targetService.ratingTotal || 0) : 0;
+      const newCount = currentCount + 1;
+      const newTotal = currentTotal + ratingVal;
+      newAvgRating = (newTotal / newCount).toFixed(1);
+
+      try {
+        await updateDoc(doc(db, 'services', serviceId), {
+          rating: newAvgRating,
+          ratingCount: newCount,
+          ratingTotal: newTotal,
+          completedGigs: (targetService.completedGigs || 0) + 1,
+          lastRating: ratingVal,
+          lastReview: commentVal
+        });
+      } catch (err) {
+        console.warn('Error updating service rating in Firestore:', err);
+      }
+    }
+
+    // 3. Clear navigation and rating modal
+    setNavigationActive(false);
+    setRatingModalOpen(false);
+    clearNavigationFromMap();
+
+    // 4. Pop-up animation thanking user for using service and rating service
+    setThankUserData({
+      serviceName: activeHireRequest.serviceName,
+      rating: ratingVal
+    });
+    setThankUserModalOpen(true);
+
+    // 5. Store service congratulation data (shown via real-time listener to service provider, or after user closes thank-you if testing same account)
+    setServiceCongratData({
+      requestId: activeHireRequest.id,
+      rating: ratingVal,
+      clientName: activeHireRequest.clientName,
+      newRating: newAvgRating,
+      comment: commentVal
+    });
+
+    setActiveHireRequest(null);
+    setRatingFeedback('');
+    setSelectedRating(5);
+  };
+
+  const handleZoomIn = () => {
+    if (mapInstanceRef.current) {
+      mapInstanceRef.current.zoomIn();
+    }
+  };
+
+  const handleZoomOut = () => {
+    if (mapInstanceRef.current) {
+      mapInstanceRef.current.zoomOut();
+    }
+  };
+
+  const handleCenterUser = () => {
+    setSearchedAreaFilter(null);
+    setSearchedLocationResultsOpen(false);
+    setSearchedLocationPrompt(null);
+    if (searchAreaMarkerRef.current && mapInstanceRef.current) {
+      try { mapInstanceRef.current.removeLayer(searchAreaMarkerRef.current); } catch {}
+      searchAreaMarkerRef.current = null;
+    }
+
+    if (userLatLng && mapInstanceRef.current && isFinite(userLatLng[0]) && isFinite(userLatLng[1])) {
+      try {
+        const size = mapInstanceRef.current.getSize();
+        if (size && size.x > 50 && size.y > 50) {
+          mapInstanceRef.current.flyTo(userLatLng, 16, { animate: true, duration: 1.5 });
+        } else {
+          mapInstanceRef.current.setView(userLatLng, 16);
+        }
+      } catch {
+        mapInstanceRef.current.setView(userLatLng, 16);
+      }
+      if (markerRef.current) {
+        markerRef.current.openPopup();
+      }
+    } else {
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          const lat = pos.coords.latitude;
+          const lng = pos.coords.longitude;
+          if (isFinite(lat) && isFinite(lng)) {
+            const latLng: [number, number] = [lat, lng];
+            setUserLatLng(latLng);
+            if (mapInstanceRef.current) {
+              try {
+                const size = mapInstanceRef.current.getSize();
+                if (size && size.x > 50 && size.y > 50) {
+                  mapInstanceRef.current.flyTo(latLng, 16, { animate: true, duration: 1.5 });
+                } else {
+                  mapInstanceRef.current.setView(latLng, 16);
+                }
+              } catch {
+                mapInstanceRef.current.setView(latLng, 16);
+              }
+            }
+          }
+        },
+        () => {
+          alert('Unable to retrieve your current location.');
+        },
+        { enableHighAccuracy: true }
+      );
+    }
+  };
+
+  const filteredServicesWithDistance = services
+    .filter(s => s.isOnline !== false)
+    .map(s => {
+      const sLat = Number(s.lat);
+      const sLng = Number(s.lng);
+      const distMiles =
+        userLatLng && isFinite(userLatLng[0]) && isFinite(userLatLng[1]) && isFinite(sLat) && isFinite(sLng)
+          ? calculateDistanceMiles(userLatLng[0], userLatLng[1], sLat, sLng)
+          : null;
+      return { service: s, distMiles };
+    })
+    .filter(({ service, distMiles }) => {
+      if (distMiles !== null && distMiles > nearbyMilesRadius) return false;
+      const q = seekersQuery.trim().toLowerCase();
+      if (!q) return true;
+      return (
+        service.name.toLowerCase().includes(q) ||
+        service.trade.toLowerCase().includes(q) ||
+        service.location.toLowerCase().includes(q) ||
+        (service.description || '').toLowerCase().includes(q)
+      );
+    })
+    .sort((a, b) => {
+      if (a.distMiles !== null && b.distMiles !== null) return a.distMiles - b.distMiles;
+      return 0;
+    });
+
+  const filteredServices = filteredServicesWithDistance.map(entry => entry.service);
+
+  const visiblePostNotifications = notificationsEnabled
+    ? postNotifications.filter(n =>
+        !clearedNotifIds.includes(n.id) &&
+        ((n.kind === 'service' && notifyServicesEnabled) ||
+        (n.kind === 'market' && notifyItemsEnabled))
+      )
+    : [];
+  const unreadPostNotifCount = visiblePostNotifications.filter(n => !readNotifIds.includes(n.id)).length;
+  const isBellGlowing = notificationsEnabled && unreadPostNotifCount > 0;
+
+  const searchedAreaServices = searchedAreaFilter
+    ? services.filter(s =>
+        s.isOnline !== false &&
+        matchesSearchedArea(Number(s.lat), Number(s.lng), s.location, searchedAreaFilter)
+      )
+    : [];
+
+  const searchedAreaMarketItems = searchedAreaFilter
+    ? marketListings.filter(m =>
+        m.type === 'market' &&
+        matchesSearchedArea(Number(m.lat), Number(m.lng), m.location, searchedAreaFilter)
+      )
+    : [];
+
+  const promptAvailableServicesCount = searchedLocationPrompt
+    ? services.filter(s =>
+        s.isOnline !== false &&
+        matchesSearchedArea(Number(s.lat), Number(s.lng), s.location, searchedLocationPrompt)
+      ).length
+    : 0;
+
+  const promptAvailableItemsCount = searchedLocationPrompt
+    ? marketListings.filter(m =>
+        m.type === 'market' &&
+        matchesSearchedArea(Number(m.lat), Number(m.lng), m.location, searchedLocationPrompt)
+      ).length
+    : 0;
+
+  const myServices = services.filter(s => s.userId && s.userId === (currentUid || auth.currentUser?.uid));
+
+  const handleReferralsSearchSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!referralsQuery.trim()) return;
+    setIsSearchingReferrals(true);
+    setTimeout(() => {
+      setIsSearchingReferrals(false);
+    }, 400);
+  };
+
+  const handleMarketSearchSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!marketQuery.trim()) return;
+    setIsSearchingMarket(true);
+    setTimeout(() => {
+      setIsSearchingMarket(false);
+    }, 400);
+  };
+
+  const handleOpenCreateMarketListing = () => {
+    if (!userProfile.isVerified) {
+      setActiveTab('profile');
+      alert('Please complete sign-in and face selfie verification first.');
+      return;
+    }
+    if (myReferralRecord?.status === 'frozen') {
+      alert(`Your referral account is currently frozen${myReferralRecord.frozenReason ? `: ${myReferralRecord.frozenReason}` : '. Please contact your referrer.'}`);
+      return;
+    }
+    setEditingMarketListing(null);
+    setMarketTitle('');
+    setMarketCategory('Tools & Equipment');
+    setMarketPriceOrReward('');
+    setMarketDescription('');
+    setMarketLocation(userProfile.location || '');
+    setMarketContact(userProfile.contact || '');
+    setMarketImages([]);
+    setMarketLat(userLatLng && isFinite(userLatLng[0]) ? userLatLng[0] : null);
+    setMarketLng(userLatLng && isFinite(userLatLng[1]) ? userLatLng[1] : null);
+    setMarketLocationSuggestions([]);
+    setMarketModalOpen(true);
+  };
+
+  const handleOpenEditMarketListing = (listing: MarketListing) => {
+    setEditingMarketListing(listing);
+    setMarketTitle(listing.title);
+    setMarketCategory(MARKET_ITEM_CATEGORIES.includes(listing.category) ? listing.category : MARKET_ITEM_CATEGORIES[0]);
+    setMarketPriceOrReward(listing.priceOrReward || '');
+    setMarketDescription(listing.description);
+    setMarketLocation(listing.location);
+    setMarketContact(listing.contact);
+    setMarketImages(listing.images || []);
+    setMarketLat(listing.lat !== undefined && isFinite(Number(listing.lat)) ? Number(listing.lat) : null);
+    setMarketLng(listing.lng !== undefined && isFinite(Number(listing.lng)) ? Number(listing.lng) : null);
+    setMarketLocationSuggestions([]);
+    setMarketModalOpen(true);
+  };
+
+  const handleMarketImagesUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files;
+    if (!files || files.length === 0) return;
+
+    const remaining = 4 - marketImages.length;
+    if (remaining <= 0) {
+      alert('You can upload up to 4 images per item listing.');
+      return;
+    }
+
+    const updatedImages = [...marketImages];
+    for (let i = 0; i < files.length && updatedImages.length < 4; i++) {
+      const file = files[i];
+      if (!file.type.startsWith('image/')) continue;
+      const rawDataUrl = await new Promise<string>((resolve) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+        reader.readAsDataURL(file);
+      });
+      if (rawDataUrl) {
+        let compressed = await compressImageDataUrl(rawDataUrl, 760, 0.7);
+        if (compressed.length > 205000) {
+          compressed = await compressImageDataUrl(rawDataUrl, 540, 0.56);
+        }
+        if (compressed.length <= 215000) {
+          updatedImages.push(compressed);
+        } else {
+          alert(`Image "${file.name}" is still too large after compression. Please pick a smaller photo.`);
+        }
+      }
+    }
+    setMarketImages(updatedImages.slice(0, 4));
+    e.target.value = '';
+  };
+
+  const handleRemoveMarketImage = (idx: number) => {
+    setMarketImages(prev => prev.filter((_, i) => i !== idx));
+  };
+
+  const handleMarketLocationInputChange = async (val: string) => {
+    setMarketLocation(val);
+    setMarketLat(null);
+    setMarketLng(null);
+    if (val.length < 3) {
+      setMarketLocationSuggestions([]);
+      return;
+    }
+    try {
+      const res = await fetch(`https://nominatim.openstreetmap.org/search?format=json&addressdetails=1&q=${encodeURIComponent(val)}`);
+      const data = await res.json();
+      if (data && data.length > 0) {
+        setMarketLocationSuggestions(data.slice(0, 5));
+      }
+    } catch (err) {
+      console.error('Market location suggestion error:', err);
+    }
+  };
+
+  const handleAutoDetectMarketLocation = () => {
+    if (!navigator.geolocation) {
+      alert('Geolocation is not supported by your browser.');
+      return;
+    }
+    setIsAutoDetectingMarketLoc(true);
+    navigator.geolocation.getCurrentPosition(
+      async (pos) => {
+        const { latitude, longitude } = pos.coords;
+        if (isFinite(latitude) && isFinite(longitude)) {
+          setMarketLat(latitude);
+          setMarketLng(longitude);
+        }
+        try {
+          const res = await fetch(`https://nominatim.openstreetmap.org/reverse?format=json&lat=${latitude}&lon=${longitude}&addressdetails=1`);
+          const data = await res.json();
+          if (data?.address?.country_code && localStorage.getItem('osm_currency_manual') !== 'true') {
+            applyDetectedCountry(data.address.country_code, data.address.country, false);
+          }
+          if (data && data.display_name) {
+            setMarketLocation(data.display_name);
+          } else {
+            setMarketLocation(`${latitude.toFixed(4)}, ${longitude.toFixed(4)}`);
+          }
+          setMarketLocationSuggestions([]);
+        } catch {
+          setMarketLocation(`${latitude.toFixed(4)}, ${longitude.toFixed(4)}`);
+        } finally {
+          setIsAutoDetectingMarketLoc(false);
+        }
+      },
+      () => {
+        alert('Unable to retrieve your current location.');
+        setIsAutoDetectingMarketLoc(false);
+      },
+      { enableHighAccuracy: true }
+    );
+  };
+
+  const handleViewListingOnMap = async (item: MarketListing) => {
+    let targetLat = Number(item.lat);
+    let targetLng = Number(item.lng);
+
+    if (!isFinite(targetLat) || !isFinite(targetLng)) {
+      if (item.location) {
+        try {
+          const res = await fetch(`https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(item.location)}`);
+          const data = await res.json();
+          if (data && data.length > 0) {
+            const pLat = parseFloat(data[0].lat);
+            const pLng = parseFloat(data[0].lon);
+            if (isFinite(pLat) && isFinite(pLng)) {
+              targetLat = pLat;
+              targetLng = pLng;
+            }
+          }
+        } catch {
+          // Fallback handled below
+        }
+      }
+    }
+
+    if (!isFinite(targetLat) || !isFinite(targetLng)) {
+      const fallback = userLatLng && isFinite(userLatLng[0]) && isFinite(userLatLng[1]) ? userLatLng : defaultCenter;
+      targetLat = fallback[0];
+      targetLng = fallback[1];
+    }
+
+    setSelectedMarketListing(null);
+    setMarketCongratModalOpen(false);
+    setMarketCongratData(null);
+    setMapSlideIndex(0);
+    setFocusedMapMarketItem(item);
+    pendingMapFocusRef.current = [targetLat, targetLng];
+    setActiveTab('gigs');
+
+    setTimeout(() => {
+      if (mapInstanceRef.current && isFinite(targetLat) && isFinite(targetLng)) {
+        try {
+          mapInstanceRef.current.invalidateSize();
+          const size = mapInstanceRef.current.getSize();
+          if (size && size.x > 50 && size.y > 50) {
+            mapInstanceRef.current.flyTo([targetLat, targetLng], 16, { animate: true, duration: 1.1 });
+          } else {
+            mapInstanceRef.current.setView([targetLat, targetLng], 16);
+          }
+        } catch {
+          try {
+            mapInstanceRef.current.setView([targetLat, targetLng], 16);
+          } catch {}
+        }
+      }
+      const existingMarker = marketMarkersRef.current[item.id];
+      if (existingMarker) {
+        try {
+          existingMarker.openTooltip();
+        } catch {}
+      }
+    }, 260);
+  };
+
+  const handleOpenMarketActionModal = (item: MarketListing, mode: 'viewing' | 'buy') => {
+    if (!auth.currentUser || !userProfile.isVerified) {
+      setSelectedMarketListing(null);
+      setActiveTab('profile');
+      alert('Please complete sign-in and identity verification first to arrange viewing or buy items.');
+      return;
+    }
+    if (myReferralRecord?.status === 'frozen') {
+      alert(`Your referral account is currently frozen${myReferralRecord.frozenReason ? `: ${myReferralRecord.frozenReason}` : '. Please contact your referrer.'}`);
+      return;
+    }
+    if (item.userId && item.userId === (currentUid || auth.currentUser.uid)) {
+      alert('This is your own listing.');
+      return;
+    }
+    if (!item.userId) {
+      alert('Owner information is missing for this listing.');
+      return;
+    }
+    setMarketReqPreferredTime(mode === 'viewing' ? 'Today / Flexible' : '');
+    setMarketReqMessage('');
+    setMarketRequestModal({ item, mode });
+  };
+
+  const handleSubmitMarketRequest = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!marketRequestModal || !auth.currentUser) return;
+    const { item, mode } = marketRequestModal;
+    if (!item.userId) return;
+
+    setIsSendingMarketRequest(true);
+    try {
+      let safeBuyerSelfie = userProfile.selfieUrl || '';
+      if (safeBuyerSelfie.length > 340000) {
+        safeBuyerSelfie = await compressImageDataUrl(safeBuyerSelfie, 360, 0.7);
+      }
+      let safeListingImg = item.images && item.images.length > 0 ? item.images[0] : '';
+      if (safeListingImg.length > 210000) {
+        safeListingImg = await compressImageDataUrl(safeListingImg, 480, 0.72);
+      }
+      const nowIso = new Date().toISOString();
+      const displayPrice = item.priceOrReward
+        ? formatPriceWithCurrencySymbol(item.priceOrReward, activeCurrency, item.currencyCode)
+        : '';
+
+      const payload: Omit<MarketRequest, 'id'> = {
+        listingId: item.id,
+        listingTitle: item.title.slice(0, 128),
+        ...(displayPrice ? { listingPrice: displayPrice.slice(0, 64) } : {}),
+        ...(safeListingImg && safeListingImg.length <= 220000 ? { listingImage: safeListingImg } : {}),
+        ...(item.location ? { listingLocation: item.location.slice(0, 256) } : {}),
+        ownerId: item.userId,
+        ...(item.providerName ? { ownerName: item.providerName.slice(0, 128) } : {}),
+        buyerId: auth.currentUser.uid,
+        buyerName: (`${userProfile.name} ${userProfile.surname}`.trim() || userProfile.email || 'Member').slice(0, 128),
+        buyerEmail: (userProfile.email || auth.currentUser.email || 'user@app').slice(0, 128),
+        ...(userProfile.contact ? { buyerContact: userProfile.contact.slice(0, 64) } : {}),
+        ...(userProfile.location ? { buyerLocation: userProfile.location.slice(0, 256) } : {}),
+        ...(safeBuyerSelfie && safeBuyerSelfie.length <= 350000 ? { buyerSelfieUrl: safeBuyerSelfie } : {}),
+        buyerIsVerified: Boolean(userProfile.isVerified),
+        requestType: mode,
+        ...(mode === 'viewing' && marketReqPreferredTime.trim() ? { preferredTime: marketReqPreferredTime.trim().slice(0, 128) } : {}),
+        ...(marketReqMessage.trim() ? { message: marketReqMessage.trim().slice(0, 500) } : {}),
+        status: 'pending',
+        buyerNotified: false,
+        createdAt: nowIso,
+        updatedAt: nowIso
+      };
+
+      await addDoc(collection(db, 'marketRequests'), payload);
+      setMarketRequestModal(null);
+      setSelectedMarketListing(null);
+      setMarketReqMessage('');
+      setMarketReqPreferredTime('');
+      setSuccessMessage(
+        mode === 'viewing'
+          ? `Viewing request sent to ${item.providerName || 'the item owner'} for "${item.title}"!`
+          : `Buy request sent to ${item.providerName || 'the item owner'} for "${item.title}"!`
+      );
+      setSuccessModalOpen(true);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, 'marketRequests');
+    } finally {
+      setIsSendingMarketRequest(false);
+    }
+  };
+
+  const handleOpenBuyerProfile = async (req: MarketRequest) => {
+    setViewingBuyerProfile({
+      buyerId: req.buyerId,
+      name: req.buyerName || 'Member',
+      email: req.buyerEmail,
+      contact: req.buyerContact,
+      location: req.buyerLocation,
+      selfieUrl: req.buyerSelfieUrl || null,
+      isVerified: req.buyerIsVerified
+    });
+    setIsLoadingBuyerProfile(true);
+    try {
+      const userSnap = await getDoc(doc(db, 'users', req.buyerId));
+      if (userSnap.exists()) {
+        const uData = userSnap.data() as UserProfile;
+        setViewingBuyerProfile({
+          buyerId: req.buyerId,
+          name: uData.name || req.buyerName || 'Member',
+          surname: uData.surname || '',
+          email: uData.email || req.buyerEmail,
+          contact: uData.contact || req.buyerContact,
+          location: uData.location || req.buyerLocation,
+          selfieUrl: uData.selfieUrl || req.buyerSelfieUrl || null,
+          isVerified: uData.isVerified ?? req.buyerIsVerified,
+          countryName: uData.countryName,
+          currencyCode: uData.currencyCode
+        });
+      }
+    } catch (err) {
+      console.warn('Could not load buyer profile doc, using request snapshot:', err);
+    } finally {
+      setIsLoadingBuyerProfile(false);
+    }
+  };
+
+  const handleOwnerRespondMarketRequest = async (req: MarketRequest, decision: 'accepted' | 'rejected') => {
+    if (!auth.currentUser || req.ownerId !== auth.currentUser.uid) return;
+    setIsRespondingMarketRequest(true);
+    try {
+      const nowIso = new Date().toISOString();
+      await updateDoc(doc(db, 'marketRequests', req.id), {
+        status: decision,
+        ownerReply: ownerPopupReplyInput.trim().slice(0, 500),
+        updatedAt: nowIso
+      });
+      dismissedOwnerMarketPopupIdsRef.current.add(req.id);
+      setOwnerPopupReplyInput('');
+      setActiveOwnerMarketPopup(null);
+      setSuccessMessage(
+        decision === 'accepted'
+          ? `You accepted ${req.buyerName}'s ${req.requestType === 'viewing' ? 'viewing' : 'buy'} request for "${req.listingTitle}"!`
+          : `You rejected ${req.buyerName}'s ${req.requestType === 'viewing' ? 'viewing' : 'buy'} request.`
+      );
+      setSuccessModalOpen(true);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `marketRequests/${req.id}`);
+    } finally {
+      setIsRespondingMarketRequest(false);
+    }
+  };
+
+  const handleDismissBuyerMarketAlert = async (req: MarketRequest) => {
+    ackedBuyerMarketAlertIdsRef.current.add(req.id);
+    setActiveBuyerMarketAlert(null);
+    try {
+      await updateDoc(doc(db, 'marketRequests', req.id), {
+        buyerNotified: true,
+        updatedAt: new Date().toISOString()
+      });
+    } catch (err) {
+      console.warn('Failed to acknowledge market request notification:', err);
+    }
+  };
+
+  const handleMarketListingSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!marketTitle.trim() || !marketDescription.trim() || !marketLocation.trim() || !marketContact.trim()) {
+      alert('Please fill in all required listing fields.');
+      return;
+    }
+    if (!auth.currentUser) {
+      alert('Please sign in first.');
+      return;
+    }
+
+    setIsSavingMarket(true);
+    try {
+      let resolvedLat = marketLat !== null && isFinite(marketLat)
+        ? marketLat
+        : (editingMarketListing?.lat !== undefined && isFinite(Number(editingMarketListing.lat)) ? Number(editingMarketListing.lat) : NaN);
+      let resolvedLng = marketLng !== null && isFinite(marketLng)
+        ? marketLng
+        : (editingMarketListing?.lng !== undefined && isFinite(Number(editingMarketListing.lng)) ? Number(editingMarketListing.lng) : NaN);
+
+      const locationChanged = !editingMarketListing || marketLocation.trim() !== editingMarketListing.location;
+      if (!isFinite(resolvedLat) || !isFinite(resolvedLng) || (locationChanged && marketLat === null)) {
+        try {
+          const res = await fetch(`https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(marketLocation.trim())}`);
+          const data = await res.json();
+          if (data && data.length > 0) {
+            const parsedLat = parseFloat(data[0].lat);
+            const parsedLng = parseFloat(data[0].lon);
+            if (isFinite(parsedLat) && isFinite(parsedLng)) {
+              resolvedLat = parsedLat;
+              resolvedLng = parsedLng;
+            }
+          }
+        } catch (geoErr) {
+          console.warn('Market geocoding fallback:', geoErr);
+        }
+      }
+
+      if (!isFinite(resolvedLat) || !isFinite(resolvedLng)) {
+        const fallback = userLatLng && isFinite(userLatLng[0]) && isFinite(userLatLng[1]) ? userLatLng : defaultCenter;
+        resolvedLat = fallback[0];
+        resolvedLng = fallback[1];
+      }
+
+      const formattedPriceForSave = normalizeSellingPriceForSave(marketPriceOrReward, activeCurrency);
+
+      if (editingMarketListing) {
+        await updateDoc(doc(db, 'marketListings', editingMarketListing.id), {
+          type: 'market',
+          title: marketTitle.trim(),
+          category: marketCategory,
+          description: marketDescription.trim(),
+          priceOrReward: formattedPriceForSave,
+          currencyCode: activeCurrency.code,
+          currencySymbol: activeCurrency.symbol,
+          location: marketLocation.trim(),
+          contact: marketContact.trim(),
+          images: marketImages.slice(0, 4),
+          lat: resolvedLat,
+          lng: resolvedLng
+        });
+        setMarketModalOpen(false);
+        setEditingMarketListing(null);
+        setSuccessMessage('Your market item has been updated!');
+        setSuccessModalOpen(true);
+      } else {
+        const newListingPayload: Omit<MarketListing, 'id'> = {
+          type: 'market',
+          title: marketTitle.trim(),
+          category: marketCategory,
+          description: marketDescription.trim(),
+          priceOrReward: formattedPriceForSave,
+          currencyCode: activeCurrency.code,
+          currencySymbol: activeCurrency.symbol,
+          location: marketLocation.trim(),
+          contact: marketContact.trim(),
+          images: marketImages.slice(0, 4),
+          lat: resolvedLat,
+          lng: resolvedLng,
+          providerName: `${userProfile.name} ${userProfile.surname}`.trim() || userProfile.email || 'Member',
+          providerLogo: userProfile.selfieUrl || '',
+          userId: auth.currentUser.uid,
+          createdAt: new Date().toISOString()
+        };
+        const createdRef = await addDoc(collection(db, 'marketListings'), newListingPayload);
+        setMarketModalOpen(false);
+        setEditingMarketListing(null);
+        setMarketCongratData({
+          id: createdRef.id,
+          ...newListingPayload
+        });
+        setMarketCongratModalOpen(true);
+      }
+    } catch (err) {
+      console.warn('Save listing error:', err);
+      alert('Could not save listing. Please check your inputs and image sizes, then try again.');
+    } finally {
+      setIsSavingMarket(false);
+    }
+  };
+
+  const handleConfirmDeleteMarketListing = async () => {
+    if (!marketListingToDelete) return;
+    setIsDeletingMarketListing(true);
+    try {
+      await deleteDoc(doc(db, 'marketListings', marketListingToDelete.id));
+      if (selectedMarketListing?.id === marketListingToDelete.id) {
+        setSelectedMarketListing(null);
+      }
+      if (focusedMapMarketItem?.id === marketListingToDelete.id) {
+        setFocusedMapMarketItem(null);
+      }
+      setMarketListingToDelete(null);
+      setSuccessMessage('Listing deleted successfully.');
+      setSuccessModalOpen(true);
+    } catch (err) {
+      console.warn('Delete listing error:', err);
+      alert('Unable to delete this listing.');
+    } finally {
+      setIsDeletingMarketListing(false);
+    }
+  };
+
+  const userReferralInviteUrl = currentUid && typeof window !== 'undefined'
+    ? `${window.location.origin}${window.location.pathname}?ref=${currentUid}`
+    : '';
+
+  const handleCopyInviteLink = async () => {
+    if (!userReferralInviteUrl) return;
+    try {
+      await navigator.clipboard.writeText(userReferralInviteUrl);
+      setCopiedInviteLink(true);
+      setTimeout(() => setCopiedInviteLink(false), 2500);
+    } catch {
+      const temp = document.createElement('input');
+      temp.value = userReferralInviteUrl;
+      document.body.appendChild(temp);
+      temp.select();
+      document.execCommand('copy');
+      document.body.removeChild(temp);
+      setCopiedInviteLink(true);
+      setTimeout(() => setCopiedInviteLink(false), 2500);
+    }
+  };
+
+  const handleNativeShareInviteLink = async () => {
+    if (!userReferralInviteUrl) return;
+    if (typeof navigator !== 'undefined' && navigator.share) {
+      try {
+        await navigator.share({
+          title: 'Join my network',
+          text: 'Sign up and verify your profile using my exact referral link:',
+          url: userReferralInviteUrl
+        });
+        return;
+      } catch {
+        // User cancelled or share unsupported, fallback to copy
+      }
+    }
+    handleCopyInviteLink();
+  };
+
+  const handleSaveBankDetails = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!auth.currentUser) {
+      setBankDetailsFeedback({ type: 'error', text: 'Please sign in first to save bank transfer details.' });
+      return;
+    }
+    const holder = bankHolderName.trim().slice(0, 128);
+    const bank = bankNameInput.trim().slice(0, 128);
+    const account = bankAccountNumber.trim().slice(0, 64);
+    if (!holder || !bank || !account) {
+      setBankDetailsFeedback({ type: 'error', text: 'Please enter Account Holder Name, Bank Name, and Account Number.' });
+      return;
+    }
+
+    setIsSavingBankDetails(true);
+    setBankDetailsFeedback(null);
+    const uid = auth.currentUser.uid;
+    const bankPath = `users/${uid}/private/bankTransfer`;
+    const payload: BankTransferDetails = {
+      accountHolderName: holder,
+      bankName: bank,
+      accountNumber: account,
+      accountType: (bankAccountType || 'Checking').trim().slice(0, 32),
+      routingOrBranchCode: bankRoutingCode.trim().slice(0, 32),
+      swiftOrIban: bankSwiftIban.trim().slice(0, 64),
+      countryCode: activeCurrency.countryCode.slice(0, 8),
+      currencyCode: activeCurrency.code.slice(0, 8),
+      payoutNote: bankPayoutNote.trim().slice(0, 200),
+      updatedAt: new Date().toISOString().slice(0, 64)
+    };
+
+    try {
+      await setDoc(doc(db, 'users', uid, 'private', 'bankTransfer'), payload);
+      setSavedBankDetails(payload);
+      setIsEditingBankDetails(false);
+      setShowFullBankAccountNumber(false);
+      setBankDetailsFeedback({ type: 'success', text: 'Bank transfer details saved privately.' });
+      playCelebrationChime();
+    } catch (err) {
+      setBankDetailsFeedback({ type: 'error', text: 'Failed to save bank transfer details. Please try again.' });
+      try {
+        handleFirestoreError(err, OperationType.WRITE, bankPath);
+      } catch {
+        // Error logged by handleFirestoreError
+      }
+    } finally {
+      setIsSavingBankDetails(false);
+    }
+  };
+
+  const handleDeleteBankDetails = async () => {
+    if (!auth.currentUser) return;
+    setIsSavingBankDetails(true);
+    setBankDetailsFeedback(null);
+    const uid = auth.currentUser.uid;
+    const bankPath = `users/${uid}/private/bankTransfer`;
+    try {
+      await deleteDoc(doc(db, 'users', uid, 'private', 'bankTransfer'));
+      setSavedBankDetails(null);
+      setBankHolderName('');
+      setBankNameInput('');
+      setBankAccountNumber('');
+      setBankAccountType('Checking');
+      setBankRoutingCode('');
+      setBankSwiftIban('');
+      setBankPayoutNote('');
+      setIsEditingBankDetails(true);
+      setShowFullBankAccountNumber(false);
+      setBankDetailsFeedback({ type: 'success', text: 'Bank transfer details removed.' });
+    } catch (err) {
+      setBankDetailsFeedback({ type: 'error', text: 'Could not remove bank transfer details.' });
+      try {
+        handleFirestoreError(err, OperationType.DELETE, bankPath);
+      } catch {
+        // Error logged by handleFirestoreError
+      }
+    } finally {
+      setIsSavingBankDetails(false);
+    }
+  };
+
+  const handleApproveReferral = async (referral: ReferralJoin) => {
+    if (!auth.currentUser || referral.referrerId !== auth.currentUser.uid) return;
+    setIsSubmittingReferralDecision(true);
+    try {
+      const reviewedAt = new Date().toISOString();
+      await updateDoc(doc(db, 'referrals', referral.id), {
+        status: 'approved',
+        rejectionReason: '',
+        frozenReason: '',
+        reviewedAt
+      });
+      setSelectedReferralReview(null);
+      setRejectReasonMode(false);
+      setFreezeReasonMode(false);
+      setReferralRejectReason('');
+      setReferralFreezeReason('');
+      setFocusedAttachment(null);
+      setSuccessMessage(`Referral ${referral.referredName || referral.referredEmail} has been approved!`);
+      setSuccessModalOpen(true);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `referrals/${referral.id}`);
+    } finally {
+      setIsSubmittingReferralDecision(false);
+    }
+  };
+
+  const handleRejectReferralSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedReferralReview || !auth.currentUser) return;
+    const trimmedReason = referralRejectReason.trim();
+    if (!trimmedReason) {
+      alert('Please enter or select a reason for rejection.');
+      return;
+    }
+    setIsSubmittingReferralDecision(true);
+    try {
+      const reviewedAt = new Date().toISOString();
+      await updateDoc(doc(db, 'referrals', selectedReferralReview.id), {
+        status: 'rejected',
+        rejectionReason: trimmedReason.slice(0, 500),
+        frozenReason: '',
+        reviewedAt
+      });
+      const targetName = selectedReferralReview.referredName || selectedReferralReview.referredEmail;
+      setSelectedReferralReview(null);
+      setRejectReasonMode(false);
+      setFreezeReasonMode(false);
+      setReferralRejectReason('');
+      setReferralFreezeReason('');
+      setFocusedAttachment(null);
+      setSuccessMessage(`Referral ${targetName} rejected. Reason recorded.`);
+      setSuccessModalOpen(true);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `referrals/${selectedReferralReview.id}`);
+    } finally {
+      setIsSubmittingReferralDecision(false);
+    }
+  };
+
+  const handleToggleFreezeReferral = async (referral: ReferralJoin, customFreezeReason?: string) => {
+    if (!auth.currentUser || referral.referrerId !== auth.currentUser.uid) return;
+    const isCurrentlyFrozen = referral.status === 'frozen';
+    setIsSubmittingReferralDecision(true);
+    try {
+      const reviewedAt = new Date().toISOString();
+      if (isCurrentlyFrozen) {
+        await updateDoc(doc(db, 'referrals', referral.id), {
+          status: 'approved',
+          frozenReason: '',
+          reviewedAt
+        });
+        setSuccessMessage(`Referral account ${referral.referredName || referral.referredEmail} has been unfrozen.`);
+      } else {
+        await updateDoc(doc(db, 'referrals', referral.id), {
+          status: 'frozen',
+          frozenReason: (customFreezeReason || 'Account frozen by referrer').trim().slice(0, 500),
+          reviewedAt
+        });
+        setSuccessMessage(`Referral account ${referral.referredName || referral.referredEmail} has been frozen.`);
+      }
+      setFreezeReasonMode(false);
+      setReferralFreezeReason('');
+      setSelectedReferralReview(null);
+      setFocusedAttachment(null);
+      setSuccessModalOpen(true);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `referrals/${referral.id}`);
+    } finally {
+      setIsSubmittingReferralDecision(false);
+    }
+  };
+
+  const perReferralProfit = customSubMonthlyFee > 0 ? customSubMonthlyFee : getSubscriptionProfitPerReferral(activeCurrency);
+
+  const filteredJoinedReferrals = joinedReferrals.filter(ref => {
+    if (referralStatusFilter !== 'all' && ref.status !== referralStatusFilter) return false;
+    const q = referralsQuery.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      (ref.referredName || '').toLowerCase().includes(q) ||
+      (ref.referredEmail || '').toLowerCase().includes(q) ||
+      (ref.referredLocation || '').toLowerCase().includes(q) ||
+      (ref.referredContact || '').toLowerCase().includes(q) ||
+      ref.status.toLowerCase().includes(q) ||
+      (ref.rejectionReason || '').toLowerCase().includes(q) ||
+      (ref.frozenReason || '').toLowerCase().includes(q)
+    );
+  });
+
+  const filteredMarketItems = marketListings.filter(item => {
+    if (item.type !== 'market') return false;
+    const q = marketQuery.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      item.title.toLowerCase().includes(q) ||
+      item.category.toLowerCase().includes(q) ||
+      item.description.toLowerCase().includes(q) ||
+      (item.priceOrReward || '').toLowerCase().includes(q) ||
+      item.location.toLowerCase().includes(q) ||
+      (item.providerName || '').toLowerCase().includes(q)
+    );
+  });
+
+  return (
+    <div style={{ position: 'relative', width: '100vw', height: '100vh', margin: 0, padding: 0, overflow: 'hidden', fontFamily: 'sans-serif', backgroundColor: '#ffffff', color: '#000000' }}>
+
+      {/* FIRESTORE QUOTA EXCEEDED FALLBACK NOTICE BANNER */}
+      {quotaExceededNotice && (
+        <div style={{
+          position: 'fixed',
+          top: 0,
+          left: 0,
+          right: 0,
+          zIndex: 9998,
+          backgroundColor: '#fef2f2',
+          borderBottom: '2px solid #ef4444',
+          padding: '10px 16px',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          boxShadow: '0 4px 12px rgba(239, 68, 68, 0.15)',
+          fontSize: '13px',
+          color: '#b91c1c'
+        }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <span style={{ fontSize: '16px' }}>⚠️</span>
+            <span><b>Cloud Sync Notice:</b> Firestore quota limit reached. The application is running in local offline-first fallback mode.</span>
+          </div>
+          <button
+            onClick={() => setQuotaExceededNotice(null)}
+            style={{
+              backgroundColor: '#ef4444',
+              color: '#ffffff',
+              border: 'none',
+              borderRadius: '6px',
+              padding: '4px 10px',
+              fontSize: '12px',
+              fontWeight: 600,
+              cursor: 'pointer'
+            }}
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {/* 5-SECOND NEWGIGS INTRO SPLASH SCREEN WITH BLURRED MOVING WALLPAPER */}
+      {showLaunchSplash && (
+        <div
+          aria-label="NewGiGs Loading Screen"
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 9999,
+            overflow: 'hidden',
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'center',
+            justifyContent: 'center',
+            backgroundColor: '#020617',
+            opacity: splashFadingOut ? 0 : 1,
+            transition: 'opacity 0.45s ease-out',
+            pointerEvents: splashFadingOut ? 'none' : 'auto',
+            padding: '24px',
+            boxSizing: 'border-box'
+          }}
+        >
+          {/* Fallback Moving Gradient Mesh */}
+          <div
+            className="splash-motion-layer"
+            style={{
+              position: 'absolute',
+              inset: '-15%',
+              background: 'radial-gradient(circle at 24% 30%, rgba(16, 185, 129, 0.45), transparent 48%), radial-gradient(circle at 76% 65%, rgba(37, 99, 235, 0.5), transparent 52%), radial-gradient(circle at 50% 85%, rgba(245, 158, 11, 0.35), transparent 45%), linear-gradient(135deg, #020617 0%, #0f172a 55%, #064e3b 100%)',
+              filter: 'blur(36px)',
+              animation: 'splashAuroraShift 5.2s ease-in-out infinite alternate',
+              zIndex: 0
+            }}
+          />
+
+          {/* Moving Blurred Wallpaper Image */}
+          {!splashWallpaperError && (
+            <img
+              src={splashWallpaperImg}
+              alt="NewGiGs atmospheric cityscape background"
+              referrerPolicy="no-referrer"
+              onError={() => setSplashWallpaperError(true)}
+              className="splash-motion-layer"
+              style={{
+                position: 'absolute',
+                inset: 0,
+                width: '100%',
+                height: '100%',
+                objectFit: 'cover',
+                filter: 'blur(16px) saturate(1.22) brightness(0.88)',
+                animation: 'splashWallpaperDrift 5.2s ease-in-out infinite alternate',
+                transformOrigin: 'center center',
+                zIndex: 1
+              }}
+            />
+          )}
+
+          {/* Secondary Moving Blurred Accent Glow Layer */}
+          <div
+            className="splash-motion-layer"
+            style={{
+              position: 'absolute',
+              inset: '-10%',
+              background: 'radial-gradient(circle at 30% 40%, rgba(56, 189, 248, 0.24), transparent 42%), radial-gradient(circle at 70% 55%, rgba(16, 185, 129, 0.24), transparent 44%)',
+              filter: 'blur(42px)',
+              animation: 'splashAuroraShift 4.8s ease-in-out infinite alternate-reverse',
+              zIndex: 2,
+              pointerEvents: 'none'
+            }}
+          />
+
+          {/* Measured Contrast Scrim */}
+          <div
+            style={{
+              position: 'absolute',
+              inset: 0,
+              background: 'linear-gradient(180deg, rgba(2, 6, 23, 0.48) 0%, rgba(2, 6, 23, 0.38) 50%, rgba(2, 6, 23, 0.72) 100%)',
+              backdropFilter: 'blur(8px)',
+              zIndex: 3,
+              pointerEvents: 'none'
+            }}
+          />
+
+          {/* Centered NewGiGs Wordmark Anchor */}
+          <div
+            style={{
+              position: 'relative',
+              zIndex: 4,
+              display: 'flex',
+              flexDirection: 'column',
+              alignItems: 'center',
+              textAlign: 'center',
+              animation: 'splashTitleReveal 0.65s cubic-bezier(0.16, 1, 0.3, 1) forwards'
+            }}
+          >
+            <div
+              style={{
+                width: '64px',
+                height: '64px',
+                borderRadius: '20px',
+                backgroundColor: 'rgba(255, 255, 255, 0.12)',
+                border: '1px solid rgba(255, 255, 255, 0.24)',
+                backdropFilter: 'blur(12px)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                marginBottom: '18px',
+                boxShadow: '0 14px 36px rgba(2, 6, 23, 0.45)'
+              }}
+            >
+              <MapPin style={{ width: '32px', height: '32px', color: '#34d399' }} />
+            </div>
+
+            <h1
+              style={{
+                fontFamily: "'Outfit', 'Plus Jakarta Sans', sans-serif",
+                fontSize: 'clamp(2.85rem, 9vw, 4.75rem)',
+                fontWeight: 800,
+                letterSpacing: '-0.03em',
+                lineHeight: 1.05,
+                margin: 0,
+                color: '#ffffff',
+                textShadow: '0 8px 28px rgba(2, 6, 23, 0.55)'
+              }}
+            >
+              New<span style={{ color: '#34d399' }}>GiGs</span>
+            </h1>
+
+            <div
+              style={{
+                fontFamily: "'Plus Jakarta Sans', sans-serif",
+                marginTop: '12px',
+                display: 'flex',
+                alignItems: 'center',
+                gap: '8px',
+                fontSize: '13px',
+                fontWeight: 500,
+                color: 'rgba(241, 245, 249, 0.88)',
+                letterSpacing: '0.02em'
+              }}
+            >
+              <span>Local Services</span>
+              <span aria-hidden="true">·</span>
+              <span>Market</span>
+              <span aria-hidden="true">·</span>
+              <span>Live Map</span>
+            </div>
+
+            {/* 5-Second Progress Indicator */}
+            <div
+              style={{
+                width: '164px',
+                height: '3px',
+                borderRadius: '9999px',
+                backgroundColor: 'rgba(255, 255, 255, 0.2)',
+                overflow: 'hidden',
+                marginTop: '28px'
+              }}
+            >
+              <div
+                style={{
+                  width: '100%',
+                  height: '100%',
+                  background: 'linear-gradient(90deg, #34d399 0%, #38bdf8 100%)',
+                  transformOrigin: 'left center',
+                  animation: 'splashProgressFill 4.65s linear forwards'
+                }}
+              />
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* POP-UP BOARD: EXPLAINS APP IS SELF-FUNDED, SAFE & TRUSTED */}
+      {showTrustBoard && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="NewGiGs Safe & Self-Funded Information Board"
+          onClick={() => {
+            playClickSound();
+            setShowTrustBoard(false);
+          }}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 9995,
+            backgroundColor: 'rgba(15, 23, 42, 0.75)',
+            backdropFilter: 'blur(10px)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: '16px',
+            boxSizing: 'border-box',
+            animation: 'fadeIn 0.28s ease-out'
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              backgroundColor: '#ffffff',
+              borderRadius: '26px',
+              width: '100%',
+              maxWidth: '470px',
+              maxHeight: '90vh',
+              overflowY: 'auto',
+              padding: '24px 22px',
+              boxShadow: '0 25px 60px -12px rgba(15, 23, 42, 0.45)',
+              border: '1.5px solid #d1fae5',
+              position: 'relative',
+              boxSizing: 'border-box',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '16px',
+              animation: 'bounceIn 0.32s ease-out'
+            }}
+          >
+            {/* Top Close Button */}
+            <button
+              type="button"
+              onClick={() => {
+                playClickSound();
+                setShowTrustBoard(false);
+              }}
+              style={{
+                position: 'absolute',
+                top: '16px',
+                right: '16px',
+                width: '32px',
+                height: '32px',
+                borderRadius: '50%',
+                backgroundColor: '#f1f5f9',
+                color: '#64748b',
+                border: 'none',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                cursor: 'pointer',
+                transition: 'background-color 0.2s'
+              }}
+              title="Close"
+              aria-label="Close Trust Board"
+            >
+              <X style={{ width: '18px', height: '18px' }} />
+            </button>
+
+            {/* Header Badge & Title */}
+            <div style={{ display: 'flex', alignItems: 'flex-start', gap: '14px', paddingRight: '36px' }}>
+              <div style={{
+                width: '52px',
+                height: '52px',
+                borderRadius: '16px',
+                backgroundColor: '#ecfdf5',
+                color: '#059669',
+                border: '1.5px solid #a7f3d0',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                flexShrink: 0,
+                boxShadow: '0 4px 12px rgba(16, 185, 129, 0.18)'
+              }}>
+                <ShieldCheck style={{ width: '28px', height: '28px' }} />
+              </div>
+              <div>
+                <span style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '4px',
+                  fontSize: '10px',
+                  fontWeight: 800,
+                  textTransform: 'uppercase',
+                  letterSpacing: '0.06em',
+                  color: '#047857',
+                  backgroundColor: '#d1fae5',
+                  padding: '3px 9px',
+                  borderRadius: '9999px',
+                  marginBottom: '4px'
+                }}>
+                  <Sparkles style={{ width: '11px', height: '11px' }} /> 100% Self-Funded &amp; Trusted
+                </span>
+                <h3 style={{ fontSize: '20px', fontWeight: 800, color: '#0f172a', margin: '2px 0 0 0', lineHeight: 1.25 }}>
+                  Welcome to NewGiGs
+                </h3>
+                <p style={{ fontSize: '12px', color: '#64748b', margin: '2px 0 0 0' }}>
+                  Independent, Safe &amp; Community Verified
+                </p>
+              </div>
+            </div>
+
+            {/* Main Statement Cards */}
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+              {/* Card 1: 100% Self-Funded */}
+              <div style={{
+                backgroundColor: '#f8fafc',
+                borderRadius: '16px',
+                padding: '14px 16px',
+                border: '1px solid #e2e8f0',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '6px'
+              }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <div style={{ width: '26px', height: '26px', borderRadius: '8px', backgroundColor: '#fef3c7', color: '#b45309', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
+                    <Award style={{ width: '15px', height: '15px' }} />
+                  </div>
+                  <h4 style={{ fontSize: '13px', fontWeight: 700, color: '#0f172a', margin: 0 }}>
+                    100% Independently Self-Funded
+                  </h4>
+                </div>
+                <p style={{ fontSize: '12px', color: '#334155', lineHeight: 1.5, margin: 0 }}>
+                  NewGiGs is wholly self-funded and community-focused. We operate without corporate venture pressure or surveillance ad models, and <strong>we never sell or monetize your personal information</strong> to third parties.
+                </p>
+              </div>
+
+              {/* Card 2: Safe & Identity-Verified */}
+              <div style={{
+                backgroundColor: '#f0fdf4',
+                borderRadius: '16px',
+                padding: '14px 16px',
+                border: '1px solid #bbf7d0',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '6px'
+              }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <div style={{ width: '26px', height: '26px', borderRadius: '8px', backgroundColor: '#dcfce7', color: '#15803d', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
+                    <ShieldCheck style={{ width: '15px', height: '15px' }} />
+                  </div>
+                  <h4 style={{ fontSize: '13px', fontWeight: 700, color: '#14532d', margin: 0 }}>
+                    Safe, Scam-Free &amp; Verified
+                  </h4>
+                </div>
+                <p style={{ fontSize: '12px', color: '#166534', lineHeight: 1.5, margin: 0 }}>
+                  Every service provider, marketplace seller, and referral passes live face selfie validation and official ID document checks. This protects our community from fraud, spam bots, and fake listings.
+                </p>
+              </div>
+
+              {/* Card 3: Transparent Community Trust Network */}
+              <div style={{
+                backgroundColor: '#eff6ff',
+                borderRadius: '16px',
+                padding: '14px 16px',
+                border: '1px solid #bfdbfe',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '6px'
+              }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <div style={{ width: '26px', height: '26px', borderRadius: '8px', backgroundColor: '#dbeafe', color: '#1d4ed8', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
+                    <Users style={{ width: '15px', height: '15px' }} />
+                  </div>
+                  <h4 style={{ fontSize: '13px', fontWeight: 700, color: '#1e3a8a', margin: 0 }}>
+                    Trusted Local Community
+                  </h4>
+                </div>
+                <p style={{ fontSize: '12px', color: '#1e40af', lineHeight: 1.5, margin: 0 }}>
+                  Directly connect with local tradespeople, explore local market goods with photo slideshows, and track service arrivals with real-time road navigation so you always know who is arriving.
+                </p>
+              </div>
+            </div>
+
+            {/* Trust Checklist Bullets */}
+            <div style={{ backgroundColor: '#f8fafc', borderRadius: '14px', padding: '12px 14px', border: '1px solid #e2e8f0', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12px', color: '#334155' }}>
+                <CheckCircle2 style={{ width: '15px', height: '15px', color: '#059669', flexShrink: 0 }} />
+                <span>Zero third-party trackers or corporate data harvesting</span>
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12px', color: '#334155' }}>
+                <CheckCircle2 style={{ width: '15px', height: '15px', color: '#059669', flexShrink: 0 }} />
+                <span>Mandatory live face selfie &amp; ID verification checks</span>
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12px', color: '#334155' }}>
+                <CheckCircle2 style={{ width: '15px', height: '15px', color: '#059669', flexShrink: 0 }} />
+                <span>Transparent referral profits &amp; direct community connections</span>
+              </div>
+            </div>
+
+            {/* Action Button */}
+            <button
+              type="button"
+              onClick={() => {
+                playClickSound();
+                setShowTrustBoard(false);
+              }}
+              style={{
+                width: '100%',
+                padding: '13px',
+                backgroundColor: '#0f172a',
+                color: '#ffffff',
+                border: 'none',
+                borderRadius: '14px',
+                fontSize: '14px',
+                fontWeight: 700,
+                cursor: 'pointer',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: '8px',
+                boxShadow: '0 4px 14px rgba(15, 23, 42, 0.25)',
+                transition: 'transform 0.1s ease'
+              }}
+            >
+              <CheckCircle2 style={{ width: '16px', height: '16px', color: '#34d399' }} />
+              Got It, Continue to NewGiGs
+            </button>
+          </div>
+        </div>
+      )}
+      
+      {/* MAIN CONTENT AREA */}
+      <div style={{ position: 'absolute', inset: 0, bottom: '56px' }}>
+        {/* GiGs Tab (Map View) */}
+        <div style={{ display: activeTab === 'gigs' ? 'block' : 'none', width: '100%', height: '100%', position: 'relative' }}>
+          <div ref={mapContainerRef} style={{ width: '100%', height: '100%', position: 'absolute', inset: 0, zIndex: 0 }} />
+
+          {/* LIVE ROAD NAVIGATION HUD (Shown when service accepts hire request) */}
+          {navigationActive && activeHireRequest && (
+            <div style={{ position: 'absolute', top: '16px', left: '50%', transform: 'translateX(-50%)', zIndex: 1050, width: '92%', maxWidth: '480px', backgroundColor: 'rgba(255, 255, 255, 0.96)', backdropFilter: 'blur(14px)', borderRadius: '20px', padding: '14px 16px', boxShadow: '0 12px 30px rgba(0, 0, 0, 0.22)', border: '1px solid rgba(255, 255, 255, 0.9)', boxSizing: 'border-box' }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', marginBottom: '10px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0, flex: 1 }}>
+                  {activeHireRequest.serviceProviderLogo ? (
+                    <img src={activeHireRequest.serviceProviderLogo} alt="Service" style={{ width: '40px', height: '40px', borderRadius: '50%', objectFit: 'cover', border: '2px solid #2563eb', flexShrink: 0 }} />
+                  ) : (
+                    <div style={{ width: '40px', height: '40px', borderRadius: '50%', backgroundColor: '#2563eb', color: '#ffffff', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
+                      <Car style={{ width: '20px', height: '20px' }} />
+                    </div>
+                  )}
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                      <span style={{ fontSize: '14px', fontWeight: 700, color: '#0f172a', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {activeHireRequest.serviceName}
+                      </span>
+                      <span style={{ fontSize: '10px', fontWeight: 700, padding: '2px 7px', borderRadius: '9999px', backgroundColor: hasArrived ? '#d1fae5' : '#dbeafe', color: hasArrived ? '#059669' : '#1d4ed8', flexShrink: 0 }}>
+                        {hasArrived ? 'Arrived' : 'En Route'}
+                      </span>
+                    </div>
+                    <p style={{ fontSize: '11px', color: '#475569', margin: '2px 0 0 0', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      🎯 To: {activeHireRequest.destination}
+                    </p>
+                  </div>
+                </div>
+
+                {/* Track Service Button */}
+                {serviceCurrentLoc && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      playClickSound();
+                      if (mapInstanceRef.current && serviceCurrentLoc) {
+                        try {
+                          mapInstanceRef.current.flyTo(serviceCurrentLoc, 16, { animate: true, duration: 0.8 });
+                        } catch {}
+                      }
+                    }}
+                    style={{ width: '34px', height: '34px', borderRadius: '50%', backgroundColor: '#eff6ff', color: '#2563eb', border: '1px solid #bfdbfe', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', flexShrink: 0 }}
+                    title="Center on moving service"
+                  >
+                    <Navigation style={{ width: '16px', height: '16px' }} />
+                  </button>
+                )}
+              </div>
+
+              {/* Distance & ETA Bar */}
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', backgroundColor: '#f8fafc', borderRadius: '12px', padding: '8px 12px', marginBottom: '10px', border: '1px solid #e2e8f0', fontSize: '12px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '5px', color: '#0f172a', fontWeight: 600 }}>
+                  <MapPin style={{ width: '14px', height: '14px', color: '#2563eb' }} />
+                  <span>{remainingDistance}</span>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '5px', color: '#059669', fontWeight: 700 }}>
+                  <Clock style={{ width: '14px', height: '14px' }} />
+                  <span>ETA: {remainingEta}</span>
+                </div>
+              </div>
+
+              {/* Navigation Actions: Cancel (Both) + GiG Completed (User Only) */}
+              <div style={{ display: 'flex', gap: '8px' }}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    playClickSound();
+                    handleOpenCancelModal();
+                  }}
+                  style={{ flex: 1, padding: '9px 10px', backgroundColor: '#fef2f2', color: '#dc2626', border: '1px solid #fecaca', borderRadius: '10px', fontSize: '12px', fontWeight: 700, cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '4px' }}
+                >
+                  <X style={{ width: '14px', height: '14px' }} /> Cancel Navigation
+                </button>
+
+                {activeHireRequest.clientId === (currentUid || auth.currentUser?.uid) ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      playClickSound();
+                      setSelectedRating(5);
+                      setHoverRating(0);
+                      setRatingFeedback('');
+                      setRatingModalOpen(true);
+                    }}
+                    style={{ flex: 1, padding: '9px 10px', backgroundColor: '#059669', color: '#ffffff', border: 'none', borderRadius: '10px', fontSize: '12px', fontWeight: 700, cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '4px', boxShadow: '0 4px 10px rgba(5, 150, 105, 0.3)' }}
+                  >
+                    <CheckCircle2 style={{ width: '14px', height: '14px' }} /> GiG Completed
+                  </button>
+                ) : (
+                  <div style={{ flex: 1, padding: '9px 10px', backgroundColor: '#f1f5f9', color: '#64748b', borderRadius: '10px', fontSize: '11px', fontWeight: 600, display: 'flex', alignItems: 'center', justifyContent: 'center', textAlign: 'center' }}>
+                    Client completes GiG
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Active Searched Location Filter Banner */}
+          {searchedAreaFilter && !navigationActive && (
+            <div style={{ position: 'absolute', top: '18px', left: '50%', transform: 'translateX(-50%)', zIndex: 1018, maxWidth: '92%', backgroundColor: 'rgba(15, 23, 42, 0.92)', backdropFilter: 'blur(10px)', color: '#ffffff', borderRadius: '9999px', padding: '7px 12px', display: 'flex', alignItems: 'center', gap: '8px', boxShadow: '0 8px 20px rgba(0,0,0,0.25)', border: '1px solid rgba(255,255,255,0.18)' }}>
+              <MapPin style={{ width: '14px', height: '14px', color: '#38bdf8', flexShrink: 0 }} />
+              <span style={{ fontSize: '11px', fontWeight: 700, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: '180px' }}>
+                {searchedAreaFilter.shortName} ({searchedAreaServices.length} svc • {searchedAreaMarketItems.length} items)
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  playClickSound();
+                  setSearchedLocationResultsOpen(true);
+                }}
+                style={{ backgroundColor: '#2563eb', color: '#ffffff', border: 'none', borderRadius: '9999px', padding: '3px 9px', fontSize: '10px', fontWeight: 800, cursor: 'pointer', flexShrink: 0 }}
+              >
+                View List
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  playClickSound();
+                  setSearchedAreaFilter(null);
+                  setSearchedLocationResultsOpen(false);
+                  if (searchAreaMarkerRef.current && mapInstanceRef.current) {
+                    try { mapInstanceRef.current.removeLayer(searchAreaMarkerRef.current); } catch {}
+                    searchAreaMarkerRef.current = null;
+                  }
+                }}
+                style={{ backgroundColor: 'rgba(255,255,255,0.16)', color: '#ffffff', border: 'none', borderRadius: '9999px', padding: '3px 8px', fontSize: '10px', fontWeight: 700, cursor: 'pointer', flexShrink: 0 }}
+                title="Reset to my location"
+              >
+                Reset
+              </button>
+            </div>
+          )}
+
+          {/* Collapsible Search Bar Popup with Small Icon Inside (No X) */}
+          {searchOpen && (
+            <div style={{ position: 'absolute', top: '24px', left: '50%', transform: 'translateX(-50%)', zIndex: 1025, width: '90%', maxWidth: '480px' }}>
+              <form onSubmit={handleSearchSubmit} style={{ display: 'flex', alignItems: 'center', backgroundColor: 'rgba(255, 255, 255, 0.95)', backdropFilter: 'blur(12px)', borderRadius: '9999px', padding: '8px 12px 8px 16px', boxShadow: '0 10px 25px -5px rgba(0, 0, 0, 0.2), 0 8px 10px -6px rgba(0, 0, 0, 0.2)', border: '1px solid rgba(255, 255, 255, 0.8)' }}>
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Search area, address, city, or province..."
+                  autoFocus
+                  style={{ flex: 1, border: 'none', background: 'transparent', outline: 'none', fontSize: '14px', color: '#000000' }}
+                />
+                <button
+                  type="submit"
+                  disabled={isSearching}
+                  onClick={() => playClickSound()}
+                  style={{ background: 'none', border: 'none', cursor: 'pointer', padding: '6px', color: '#000000', display: 'flex', alignItems: 'center', justifyContent: 'center', transition: 'transform 0.2s' }}
+                  title="Search"
+                >
+                  {isSearching ? <Loader2 style={{ width: '18px', height: '18px', animation: 'spin 1s linear infinite' }} /> : <Search style={{ width: '18px', height: '18px' }} />}
+                </button>
+              </form>
+            </div>
+          )}
+
+          {/* Post-Search Question Card: Ask if user wants to see items & services in searched location */}
+          {searchedLocationPrompt && (
+            <div style={{ position: 'absolute', top: '68px', left: '50%', transform: 'translateX(-50%)', zIndex: 1030, width: '90%', maxWidth: '390px', backgroundColor: 'rgba(255, 255, 255, 0.97)', backdropFilter: 'blur(14px)', borderRadius: '20px', padding: '16px', boxShadow: '0 18px 40px rgba(15, 23, 42, 0.28)', border: '1.5px solid #bfdbfe', animation: 'bounceIn 0.35s ease-out', boxSizing: 'border-box' }}>
+              <div style={{ display: 'flex', alignItems: 'flex-start', gap: '10px', marginBottom: '10px' }}>
+                <div style={{ width: '36px', height: '36px', borderRadius: '10px', backgroundColor: '#eff6ff', color: '#2563eb', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
+                  <MapPin style={{ width: '18px', height: '18px' }} />
+                </div>
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <h4 style={{ fontSize: '14px', fontWeight: 800, color: '#0f172a', margin: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {searchedLocationPrompt.shortName}
+                  </h4>
+                  <p style={{ fontSize: '12px', color: '#475569', margin: '3px 0 0 0', lineHeight: 1.4 }}>
+                    Would you like to see items and services available in this location?
+                  </p>
+                  <div style={{ display: 'flex', gap: '6px', marginTop: '6px', flexWrap: 'wrap' }}>
+                    <span style={{ fontSize: '10px', fontWeight: 700, backgroundColor: '#dbeafe', color: '#1d4ed8', padding: '2px 8px', borderRadius: '9999px' }}>
+                      {promptAvailableServicesCount} Service{promptAvailableServicesCount === 1 ? '' : 's'}
+                    </span>
+                    <span style={{ fontSize: '10px', fontWeight: 700, backgroundColor: '#d1fae5', color: '#047857', padding: '2px 8px', borderRadius: '9999px' }}>
+                      {promptAvailableItemsCount} Market Item{promptAvailableItemsCount === 1 ? '' : 's'}
+                    </span>
+                  </div>
+                </div>
+              </div>
+              <div style={{ display: 'flex', gap: '8px' }}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    playClickSound();
+                    setSearchedLocationPrompt(null);
+                  }}
+                  style={{ flex: 1, padding: '9px 10px', backgroundColor: '#f1f5f9', color: '#334155', border: '1px solid #cbd5e1', borderRadius: '10px', fontSize: '12px', fontWeight: 700, cursor: 'pointer' }}
+                >
+                  No, Just Map
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    playClickSound();
+                    setSearchedAreaFilter(searchedLocationPrompt);
+                    setSearchedLocationPrompt(null);
+                    setSearchedResultsTab('all');
+                    setSearchedLocationResultsOpen(true);
+                  }}
+                  style={{ flex: 1.4, padding: '9px 10px', backgroundColor: '#2563eb', color: '#ffffff', border: 'none', borderRadius: '10px', fontSize: '12px', fontWeight: 700, cursor: 'pointer', boxShadow: '0 4px 12px rgba(37, 99, 235, 0.3)' }}
+                >
+                  Yes, Show Available
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Floating Bubbles positioned safely above bottom menu bar */}
+          <div style={{ position: 'absolute', bottom: '76px', right: '24px', zIndex: 1000, display: 'flex', flexDirection: 'column', gap: '10px' }}>
+            {/* Notification Bell Bubble ON TOP OF Search Icon */}
+            <button
+              type="button"
+              onClick={() => {
+                playClickSound();
+                setNotificationsModalOpen(true);
+                setBellRinging(false);
+              }}
+              style={{
+                position: 'relative',
+                width: '46px',
+                height: '46px',
+                borderRadius: '50%',
+                backgroundColor: isBellGlowing ? '#fef3c7' : notificationsModalOpen ? '#000000' : 'rgba(255, 255, 255, 0.95)',
+                color: isBellGlowing ? '#b45309' : notificationsModalOpen ? '#ffffff' : '#000000',
+                border: isBellGlowing ? '2px solid #f59e0b' : '1px solid rgba(0, 0, 0, 0.15)',
+                boxShadow: isBellGlowing ? undefined : '0 6px 20px rgba(0, 0, 0, 0.2)',
+                animation: isBellGlowing ? 'bellGlowPulse 1.6s infinite' : 'none',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                cursor: 'pointer',
+                transition: 'all 0.2s'
+              }}
+              title={notificationsEnabled ? `Notifications (${unreadPostNotifCount} new)` : 'Notifications (Muted in Settings)'}
+              aria-label="Notifications"
+            >
+              <Bell
+                style={{
+                  width: '20px',
+                  height: '20px',
+                  animation: bellRinging ? 'bellRing 0.85s ease-in-out infinite' : 'none',
+                  transformOrigin: 'top center'
+                }}
+              />
+              {notificationsEnabled && unreadPostNotifCount > 0 && (
+                <span
+                  style={{
+                    position: 'absolute',
+                    top: '-4px',
+                    right: '-4px',
+                    minWidth: '19px',
+                    height: '19px',
+                    borderRadius: '9999px',
+                    backgroundColor: '#ef4444',
+                    color: '#ffffff',
+                    fontSize: '10px',
+                    fontWeight: 800,
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    padding: '0 4px',
+                    border: '2px solid #ffffff',
+                    boxShadow: '0 2px 6px rgba(239, 68, 68, 0.45)'
+                  }}
+                >
+                  {unreadPostNotifCount > 9 ? '9+' : unreadPostNotifCount}
+                </span>
+              )}
+            </button>
+
+            {/* Search Toggle Bubble */}
+            <button
+              type="button"
+              onClick={() => {
+                playClickSound();
+                setSearchOpen(!searchOpen);
+              }}
+              style={{ width: '46px', height: '46px', borderRadius: '50%', backgroundColor: searchOpen ? '#000000' : 'rgba(255, 255, 255, 0.95)', color: searchOpen ? '#ffffff' : '#000000', border: '1px solid rgba(0, 0, 0, 0.15)', boxShadow: '0 6px 20px rgba(0, 0, 0, 0.2)', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', transition: 'all 0.2s' }}
+              title="Search Location"
+            >
+              <Search style={{ width: '20px', height: '20px' }} />
+            </button>
+
+            {/* Satellite View Toggle Bubble */}
+            <button
+              type="button"
+              onClick={() => {
+                playClickSound();
+                setIsSatellite(!isSatellite);
+              }}
+              style={{ width: '46px', height: '46px', borderRadius: '50%', backgroundColor: isSatellite ? '#000000' : 'rgba(255, 255, 255, 0.95)', color: isSatellite ? '#ffffff' : '#000000', border: '1px solid rgba(0, 0, 0, 0.15)', boxShadow: '0 6px 20px rgba(0, 0, 0, 0.2)', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', transition: 'all 0.2s' }}
+              title={isSatellite ? 'Switch to Standard Map' : 'Switch to Satellite View'}
+            >
+              <Globe style={{ width: '20px', height: '20px' }} />
+            </button>
+
+            {/* My Location Bubble */}
+            <button
+              type="button"
+              onClick={() => {
+                playClickSound();
+                handleCenterUser();
+              }}
+              style={{ width: '46px', height: '46px', borderRadius: '50%', backgroundColor: 'rgba(255, 255, 255, 0.95)', color: '#000000', border: '1px solid rgba(0, 0, 0, 0.15)', boxShadow: '0 6px 20px rgba(0, 0, 0, 0.2)', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', transition: 'all 0.2s' }}
+              title="Center on My Location"
+            >
+              <Crosshair style={{ width: '20px', height: '20px' }} />
+            </button>
+
+            {/* Zoom In Bubble */}
+            <button
+              type="button"
+              onClick={() => {
+                playClickSound();
+                handleZoomIn();
+              }}
+              style={{ width: '46px', height: '46px', borderRadius: '50%', backgroundColor: 'rgba(255, 255, 255, 0.95)', color: '#000000', border: '1px solid rgba(0, 0, 0, 0.15)', boxShadow: '0 6px 20px rgba(0, 0, 0, 0.2)', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', transition: 'all 0.2s' }}
+              title="Zoom In"
+            >
+              <Plus style={{ width: '20px', height: '20px' }} />
+            </button>
+
+            {/* Zoom Out Bubble */}
+            <button
+              type="button"
+              onClick={() => {
+                playClickSound();
+                handleZoomOut();
+              }}
+              style={{ width: '46px', height: '46px', borderRadius: '50%', backgroundColor: 'rgba(255, 255, 255, 0.95)', color: '#000000', border: '1px solid rgba(0, 0, 0, 0.15)', boxShadow: '0 6px 20px rgba(0, 0, 0, 0.2)', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', transition: 'all 0.2s' }}
+              title="Zoom Out"
+            >
+              <Minus style={{ width: '20px', height: '20px' }} />
+            </button>
+          </div>
+
+          {/* GiGs Map Feature Info Button (Top-Right) */}
+          {!navigationActive && (
+            <button
+              type="button"
+              onClick={() => {
+                playClickSound();
+                setActiveFeatureInfo('gigs');
+              }}
+              style={{
+                position: 'absolute',
+                top: '18px',
+                right: '24px',
+                zIndex: 1005,
+                width: '38px',
+                height: '38px',
+                borderRadius: '50%',
+                backgroundColor: 'rgba(255, 255, 255, 0.95)',
+                color: '#0f172a',
+                border: '1px solid rgba(0, 0, 0, 0.14)',
+                boxShadow: '0 4px 14px rgba(0, 0, 0, 0.16)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                cursor: 'pointer'
+              }}
+              title="About GiGs Map"
+              aria-label="About GiGs Map"
+            >
+              <Info style={{ width: '18px', height: '18px' }} />
+            </button>
+          )}
+
+          {/* Pending Market Requests Floating Pill on Map for Item Owners */}
+          {!navigationActive && incomingMarketRequests.some(r => r.status === 'pending') && (
+            <button
+              type="button"
+              onClick={() => {
+                playClickSound();
+                const firstPending = incomingMarketRequests.find(r => r.status === 'pending');
+                if (firstPending) {
+                  dismissedOwnerMarketPopupIdsRef.current.delete(firstPending.id);
+                  setOwnerPopupReplyInput('');
+                  setActiveOwnerMarketPopup(firstPending);
+                } else {
+                  setMarketRequestsDrawerOpen(true);
+                }
+              }}
+              style={{
+                position: 'absolute',
+                top: '18px',
+                left: '16px',
+                zIndex: 1020,
+                backgroundColor: '#059669',
+                color: '#ffffff',
+                border: '2px solid #ffffff',
+                borderRadius: '9999px',
+                padding: '8px 14px',
+                fontSize: '12px',
+                fontWeight: 800,
+                cursor: 'pointer',
+                display: 'flex',
+                alignItems: 'center',
+                gap: '6px',
+                boxShadow: '0 8px 22px rgba(5, 150, 105, 0.45)',
+                animation: 'bounceIn 0.4s ease-out'
+              }}
+            >
+              <Bell style={{ width: '15px', height: '15px' }} />
+              {incomingMarketRequests.filter(r => r.status === 'pending').length} Item Request{incomingMarketRequests.filter(r => r.status === 'pending').length > 1 ? 's' : ''}
+            </button>
+          )}
+
+          {/* FLOATING MAP ITEM SLIDESHOW PREVIEW CARD (When viewing a Market listing on the map) */}
+          {focusedMapMarketItem && !navigationActive && (() => {
+            const liveMapItem = marketListings.find(m => m.id === focusedMapMarketItem.id) || focusedMapMarketItem;
+            const slideImgs = (liveMapItem.images || []).slice(0, 4);
+            const activeIdx = slideImgs.length > 0 ? mapSlideIndex % slideImgs.length : 0;
+            const isMapItemOwner = Boolean(liveMapItem.userId && liveMapItem.userId === (currentUid || auth.currentUser?.uid));
+            const mapDisplayPrice = liveMapItem.priceOrReward
+              ? formatPriceWithCurrencySymbol(liveMapItem.priceOrReward, activeCurrency, liveMapItem.currencyCode)
+              : '';
+            return (
+              <div style={{
+                position: 'absolute',
+                bottom: '74px',
+                left: '16px',
+                zIndex: 1015,
+                width: '305px',
+                maxWidth: 'calc(100vw - 96px)',
+                backgroundColor: 'rgba(255, 255, 255, 0.97)',
+                backdropFilter: 'blur(12px)',
+                borderRadius: '18px',
+                overflow: 'hidden',
+                boxShadow: '0 14px 34px rgba(15, 23, 42, 0.25)',
+                border: '1.5px solid #a7f3d0',
+                animation: 'bounceIn 0.35s ease-out',
+                boxSizing: 'border-box'
+              }}>
+                {/* Slideshow Image Area */}
+                <div style={{ position: 'relative', width: '100%', height: '132px', backgroundColor: '#ecfdf5', overflow: 'hidden' }}>
+                  {slideImgs.length > 0 ? (
+                    <>
+                      {slideImgs.map((src, idx) => (
+                        <img
+                          key={idx}
+                          src={src}
+                          alt={`${liveMapItem.title} slide ${idx + 1}`}
+                          onClick={() => {
+                            playClickSound();
+                            openFullScreenItemImages(slideImgs, activeIdx, liveMapItem.title, mapDisplayPrice);
+                          }}
+                          style={{
+                            position: 'absolute',
+                            inset: 0,
+                            width: '100%',
+                            height: '100%',
+                            objectFit: 'cover',
+                            opacity: idx === activeIdx ? 1 : 0,
+                            transition: 'opacity 0.45s ease',
+                            cursor: 'zoom-in',
+                            pointerEvents: idx === activeIdx ? 'auto' : 'none'
+                          }}
+                        />
+                      ))}
+                      {slideImgs.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            playClickSound();
+                            openFullScreenItemImages(slideImgs, activeIdx, liveMapItem.title, mapDisplayPrice);
+                          }}
+                          style={{ position: 'absolute', bottom: '8px', right: '8px', width: '26px', height: '26px', borderRadius: '7px', backgroundColor: 'rgba(15, 23, 42, 0.7)', color: '#ffffff', border: 'none', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', zIndex: 3 }}
+                          title="View full screen"
+                          aria-label="View image full screen"
+                        >
+                          <Maximize2 style={{ width: '13px', height: '13px' }} />
+                        </button>
+                      )}
+                      {slideImgs.length > 1 && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              playClickSound();
+                              setMapSlideIndex(prev => (prev - 1 + slideImgs.length) % slideImgs.length);
+                            }}
+                            style={{ position: 'absolute', left: '6px', top: '50%', transform: 'translateY(-50%)', width: '26px', height: '26px', borderRadius: '50%', backgroundColor: 'rgba(15, 23, 42, 0.65)', color: '#ffffff', border: 'none', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', zIndex: 2 }}
+                            aria-label="Previous photo"
+                          >
+                            <ChevronLeft style={{ width: '15px', height: '15px' }} />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              playClickSound();
+                              setMapSlideIndex(prev => (prev + 1) % slideImgs.length);
+                            }}
+                            style={{ position: 'absolute', right: '6px', top: '50%', transform: 'translateY(-50%)', width: '26px', height: '26px', borderRadius: '50%', backgroundColor: 'rgba(15, 23, 42, 0.65)', color: '#ffffff', border: 'none', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', zIndex: 2 }}
+                            aria-label="Next photo"
+                          >
+                            <ChevronRight style={{ width: '15px', height: '15px' }} />
+                          </button>
+                          <div style={{ position: 'absolute', bottom: '6px', left: '50%', transform: 'translateX(-50%)', display: 'flex', gap: '4px', backgroundColor: 'rgba(15,23,42,0.55)', padding: '3px 7px', borderRadius: '9999px', zIndex: 2 }}>
+                            {slideImgs.map((_, idx) => (
+                              <span
+                                key={idx}
+                                onClick={() => setMapSlideIndex(idx)}
+                                style={{ width: idx === activeIdx ? '12px' : '5px', height: '5px', borderRadius: '9999px', backgroundColor: idx === activeIdx ? '#10b981' : 'rgba(255,255,255,0.7)', transition: 'all 0.25s', cursor: 'pointer' }}
+                              />
+                            ))}
+                          </div>
+                        </>
+                      )}
+                    </>
+                  ) : (
+                    <div style={{ width: '100%', height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#059669' }}>
+                      <ShoppingBag style={{ width: '34px', height: '34px' }} />
+                    </div>
+                  )}
+
+                  {mapDisplayPrice && (
+                    <div style={{ position: 'absolute', top: '8px', left: '8px', backgroundColor: '#059669', color: '#ffffff', fontSize: '11px', fontWeight: 800, padding: '3px 8px', borderRadius: '6px', boxShadow: '0 2px 8px rgba(0,0,0,0.2)', zIndex: 2 }}>
+                      {mapDisplayPrice}
+                    </div>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      playClickSound();
+                      setFocusedMapMarketItem(null);
+                    }}
+                    style={{ position: 'absolute', top: '8px', right: '8px', width: '24px', height: '24px', borderRadius: '50%', backgroundColor: 'rgba(15, 23, 42, 0.72)', color: '#ffffff', border: 'none', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', zIndex: 3 }}
+                    title="Close preview"
+                  >
+                    <X style={{ width: '13px', height: '13px' }} />
+                  </button>
+                </div>
+
+                {/* Details + Arrange Viewing / Buy Actions */}
+                <div style={{ padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' }}>
+                    <h4 style={{ fontSize: '13px', fontWeight: 700, color: '#0f172a', margin: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1 }}>
+                      {liveMapItem.title}
+                    </h4>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        playClickSound();
+                        setSelectedMarketListing(liveMapItem);
+                      }}
+                      style={{ background: 'none', border: 'none', color: '#2563eb', fontSize: '11px', fontWeight: 700, cursor: 'pointer', padding: 0, flexShrink: 0 }}
+                    >
+                      Details
+                    </button>
+                  </div>
+                  <div style={{ fontSize: '11px', color: '#64748b', display: 'flex', alignItems: 'center', gap: '4px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    <MapPin style={{ width: '11px', height: '11px', color: '#059669', flexShrink: 0 }} />
+                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{liveMapItem.location}</span>
+                  </div>
+
+                  {!isMapItemOwner ? (
+                    <div style={{ display: 'flex', gap: '6px', marginTop: '2px' }}>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          playClickSound();
+                          handleOpenMarketActionModal(liveMapItem, 'viewing');
+                        }}
+                        style={{ flex: 1, padding: '7px 6px', backgroundColor: '#eff6ff', color: '#2563eb', border: '1px solid #bfdbfe', borderRadius: '8px', fontSize: '11px', fontWeight: 700, cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '4px' }}
+                      >
+                        <Calendar style={{ width: '12px', height: '12px' }} /> Arrange Viewing
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          playClickSound();
+                          handleOpenMarketActionModal(liveMapItem, 'buy');
+                        }}
+                        style={{ flex: 1, padding: '7px 6px', backgroundColor: '#059669', color: '#ffffff', border: 'none', borderRadius: '8px', fontSize: '11px', fontWeight: 700, cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '4px' }}
+                      >
+                        <ShoppingBag style={{ width: '12px', height: '12px' }} /> Buy Item
+                      </button>
+                    </div>
+                  ) : (
+                    <div style={{ display: 'flex', gap: '6px', marginTop: '2px' }}>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          playClickSound();
+                          handleOpenEditMarketListing(liveMapItem);
+                        }}
+                        style={{ flex: 1, padding: '7px 6px', backgroundColor: '#eff6ff', color: '#2563eb', border: '1px solid #bfdbfe', borderRadius: '8px', fontSize: '11px', fontWeight: 700, cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '4px' }}
+                      >
+                        <Edit3 style={{ width: '12px', height: '12px' }} /> Edit
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          playClickSound();
+                          setMarketListingToDelete(liveMapItem);
+                        }}
+                        style={{ flex: 1, padding: '7px 6px', backgroundColor: '#fef2f2', color: '#dc2626', border: '1px solid #fecaca', borderRadius: '8px', fontSize: '11px', fontWeight: 700, cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '4px' }}
+                      >
+                        <Trash2 style={{ width: '12px', height: '12px' }} /> Delete
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          playClickSound();
+                          setSelectedMarketListing(liveMapItem);
+                        }}
+                        style={{ flex: 1, padding: '7px 6px', backgroundColor: '#0f172a', color: '#ffffff', border: 'none', borderRadius: '8px', fontSize: '11px', fontWeight: 700, cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '4px' }}
+                      >
+                        <Eye style={{ width: '12px', height: '12px' }} /> Manage
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
+        </div>
+
+        {/* Seekers Tab - Fixed Search Header with Scrollable Cards Below & Hire / View Profile */}
+        {activeTab === 'seekers' && (
+          <div style={{ width: '100%', height: '100%', position: 'relative', display: 'flex', flexDirection: 'column', backgroundColor: '#f1f5f9', boxSizing: 'border-box', overflow: 'hidden' }}>
+            {/* Background Wallpaper & Blurred Tools */}
+            <div style={{ position: 'fixed', inset: 0, background: 'linear-gradient(135deg, #e2e8f0 0%, #cbd5e1 50%, #94a3b8 100%)', zIndex: 0, pointerEvents: 'none' }} />
+            <div style={{ position: 'absolute', top: '10%', left: '15%', filter: 'blur(8px)', opacity: 0.25, transform: 'rotate(-15deg)', zIndex: 1, pointerEvents: 'none' }}>
+              <Wrench style={{ width: '96px', height: '96px', color: '#0f172a' }} />
+            </div>
+            <div style={{ position: 'absolute', top: '50%', left: '75%', filter: 'blur(10px)', opacity: 0.25, transform: 'rotate(25deg)', zIndex: 1, pointerEvents: 'none' }}>
+              <Hammer style={{ width: '110px', height: '110px', color: '#0f172a' }} />
+            </div>
+            <div style={{ position: 'absolute', bottom: '10%', left: '20%', filter: 'blur(9px)', opacity: 0.25, transform: 'rotate(-30deg)', zIndex: 1, pointerEvents: 'none' }}>
+              <Compass style={{ width: '100px', height: '100px', color: '#0f172a' }} />
+            </div>
+
+            {/* FIXED TOP HEADER */}
+            <div style={{ position: 'relative', zIndex: 10, width: '100%', padding: '16px 16px 12px 16px', backgroundColor: 'rgba(241, 245, 249, 0.85)', backdropFilter: 'blur(12px)', borderBottom: '1px solid rgba(226, 232, 240, 0.8)', boxSizing: 'border-box', flexShrink: 0 }}>
+              <div style={{ maxWidth: '600px', margin: '0 auto', width: '100%', display: 'flex', flexDirection: 'column', gap: '12px', boxSizing: 'border-box' }}>
+                
+                {/* Seekers Always Visible Fixed Search Bar */}
+                <form onSubmit={handleSeekersSearchSubmit} style={{ display: 'flex', alignItems: 'center', backgroundColor: 'rgba(255, 255, 255, 0.98)', borderRadius: '9999px', padding: '8px 12px 8px 16px', boxShadow: '0 4px 15px rgba(0, 0, 0, 0.08)', border: '1px solid #cbd5e1', boxSizing: 'border-box', width: '100%' }}>
+                  <input
+                    type="text"
+                    value={seekersQuery}
+                    onChange={(e) => setSeekersQuery(e.target.value)}
+                    placeholder="Search work trade, company, or location..."
+                    style={{ flex: 1, border: 'none', background: 'transparent', outline: 'none', fontSize: '14px', color: '#000000', minWidth: 0 }}
+                  />
+                  <button
+                    type="submit"
+                    onClick={() => playClickSound()}
+                    style={{ background: 'none', border: 'none', cursor: 'pointer', padding: '6px', color: '#000000', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}
+                    title="Search Seekers"
+                  >
+                    <Search style={{ width: '18px', height: '18px' }} />
+                  </button>
+                </form>
+
+                {/* Section Header & Add Button */}
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
+                  <div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                      <h3 style={{ fontSize: '14px', fontWeight: 700, color: '#0f172a', margin: 0 }}>
+                        Nearby Services ({filteredServices.length})
+                      </h3>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          playClickSound();
+                          setActiveFeatureInfo('seekers');
+                        }}
+                        style={{ width: '22px', height: '22px', borderRadius: '50%', backgroundColor: '#eff6ff', color: '#2563eb', border: '1px solid #bfdbfe', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', padding: 0 }}
+                        title="About Seekers"
+                        aria-label="About Seekers feature"
+                      >
+                        <Info style={{ width: '13px', height: '13px' }} />
+                      </button>
+                    </div>
+                    <p style={{ fontSize: '11px', color: '#64748b', margin: '2px 0 0 0' }}>
+                      {userLatLng
+                        ? `Showing online services within ${nearbyMilesRadius} mi of your location`
+                        : `Waiting for GPS — showing online services (radius: ${nearbyMilesRadius} mi)`}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      playClickSound();
+                      handleCreateService();
+                    }}
+                    style={{ backgroundColor: '#2563eb', color: '#ffffff', border: 'none', borderRadius: '8px', padding: '6px 12px', fontSize: '12px', fontWeight: 600, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '4px', boxShadow: '0 4px 12px rgba(37, 99, 235, 0.3)', flexShrink: 0 }}
+                  >
+                    <PlusCircle style={{ width: '14px', height: '14px' }} /> Add Service
+                  </button>
+                </div>
+
+                {/* User-Selectable Miles Radius Bar */}
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', backgroundColor: '#ffffff', border: '1px solid #cbd5e1', borderRadius: '12px', padding: '6px 10px' }}>
+                  <span style={{ fontSize: '11px', fontWeight: 700, color: '#475569', display: 'flex', alignItems: 'center', gap: '4px', marginRight: '2px' }}>
+                    <Compass style={{ width: '13px', height: '13px', color: '#2563eb' }} />
+                    Miles:
+                  </span>
+                  {[2, 5, 10, 25, 50].map((m) => (
+                    <button
+                      key={m}
+                      type="button"
+                      onClick={() => {
+                        playClickSound();
+                        handleChangeNearbyMiles(m);
+                      }}
+                      style={{
+                        border: nearbyMilesRadius === m ? '1px solid #2563eb' : '1px solid #e2e8f0',
+                        backgroundColor: nearbyMilesRadius === m ? '#2563eb' : '#f8fafc',
+                        color: nearbyMilesRadius === m ? '#ffffff' : '#334155',
+                        borderRadius: '9999px',
+                        padding: '3px 8px',
+                        fontSize: '11px',
+                        fontWeight: 700,
+                        cursor: 'pointer'
+                      }}
+                    >
+                      {m} mi
+                    </button>
+                  ))}
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '4px', marginLeft: 'auto' }}>
+                    <input
+                      type="number"
+                      min={0.5}
+                      max={500}
+                      step="0.5"
+                      value={customMilesInput}
+                      onChange={(e) => {
+                        setCustomMilesInput(e.target.value);
+                        const parsed = parseFloat(e.target.value);
+                        if (isFinite(parsed) && parsed >= 0.5) {
+                          handleChangeNearbyMiles(parsed);
+                        }
+                      }}
+                      aria-label="Custom miles radius"
+                      style={{ width: '52px', padding: '3px 6px', borderRadius: '6px', border: '1px solid #cbd5e1', fontSize: '11px', fontWeight: 700, textAlign: 'center', color: '#0f172a', outline: 'none' }}
+                    />
+                    <span style={{ fontSize: '11px', color: '#64748b', fontWeight: 600 }}>mi</span>
+                  </div>
+                </div>
+
+              </div>
+            </div>
+
+            {/* SCROLLABLE COMPACT CONTACT LIST VIEW */}
+            <div style={{ position: 'relative', zIndex: 2, flex: 1, overflowY: 'auto', padding: '12px 14px', boxSizing: 'border-box' }}>
+              <div style={{ maxWidth: '600px', margin: '0 auto', display: 'flex', flexDirection: 'column', gap: '8px', width: '100%', boxSizing: 'border-box', paddingBottom: '32px' }}>
+                {filteredServicesWithDistance.length === 0 ? (
+                  <div style={{ textAlign: 'center', padding: '32px 24px', backgroundColor: 'rgba(255,255,255,0.9)', backdropFilter: 'blur(12px)', borderRadius: '16px', color: '#64748b' }}>
+                    <p style={{ fontWeight: 700, margin: '0 0 4px 0', color: '#0f172a' }}>No online services within {nearbyMilesRadius} miles</p>
+                    <p style={{ fontSize: '12px', margin: '0 0 12px 0' }}>Only online services near your location appear here. Try increasing your miles radius or searching another trade.</p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        playClickSound();
+                        handleChangeNearbyMiles(Math.min(500, nearbyMilesRadius * 2));
+                      }}
+                      style={{ backgroundColor: '#2563eb', color: '#ffffff', border: 'none', borderRadius: '9999px', padding: '7px 14px', fontSize: '12px', fontWeight: 700, cursor: 'pointer' }}
+                    >
+                      Expand to {Math.min(500, nearbyMilesRadius * 2)} miles
+                    </button>
+                  </div>
+                ) : (
+                  filteredServicesWithDistance.map(({ service, distMiles }) => {
+                    const isOwner = Boolean(service.userId && service.userId === (currentUid || auth.currentUser?.uid));
+                    return (
+                      <div
+                        key={service.id}
+                        onClick={() => {
+                          playClickSound();
+                          setSelectedServiceProfile(service);
+                        }}
+                        style={{
+                          backgroundColor: 'rgba(255, 255, 255, 0.96)',
+                          backdropFilter: 'blur(10px)',
+                          borderRadius: '12px',
+                          padding: '9px 12px',
+                          border: '1px solid rgba(226, 232, 240, 0.95)',
+                          boxShadow: '0 2px 8px rgba(15, 23, 42, 0.05)',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: '10px',
+                          boxSizing: 'border-box',
+                          width: '100%',
+                          cursor: 'pointer'
+                        }}
+                      >
+                        {/* Left Avatar with Green Online Dot */}
+                        <div style={{ position: 'relative', flexShrink: 0 }}>
+                          {service.providerLogo ? (
+                            <img src={service.providerLogo} alt={service.name} style={{ width: '40px', height: '40px', borderRadius: '50%', objectFit: 'cover', border: '2px solid #2563eb', display: 'block' }} />
+                          ) : (
+                            <div style={{ width: '40px', height: '40px', borderRadius: '50%', backgroundColor: '#2563eb', color: '#ffffff', display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 700, fontSize: '13px' }}>
+                              {service.name.split(' ').map(n => n[0]).join('').substring(0, 2).toUpperCase()}
+                            </div>
+                          )}
+                          <span style={{ position: 'absolute', bottom: 0, right: 0, width: '10px', height: '10px', borderRadius: '50%', backgroundColor: '#16a34a', border: '2px solid #ffffff' }} />
+                        </div>
+
+                        {/* Middle Compact Contact Info */}
+                        <div style={{ minWidth: 0, flex: 1, display: 'flex', flexDirection: 'column', gap: '2px' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0 }}>
+                            <h4 style={{ fontSize: '14px', fontWeight: 700, color: '#0f172a', margin: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                              {service.name}
+                            </h4>
+                            <span style={{ display: 'inline-block', backgroundColor: '#dbeafe', color: '#1d4ed8', fontSize: '10px', fontWeight: 700, padding: '1px 6px', borderRadius: '9999px', flexShrink: 0 }}>
+                              {service.trade}
+                            </span>
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '2px', fontSize: '11px', fontWeight: 700, color: '#b45309', flexShrink: 0 }}>
+                              <Star style={{ width: '11px', height: '11px', fill: '#f59e0b', color: '#f59e0b' }} />
+                              {service.rating}
+                            </span>
+                          </div>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '11px', color: '#64748b', minWidth: 0 }}>
+                            {distMiles !== null && (
+                              <span style={{ backgroundColor: '#ecfdf5', color: '#047857', fontWeight: 700, fontSize: '10px', padding: '1px 6px', borderRadius: '9999px', flexShrink: 0 }}>
+                                {distMiles.toFixed(1)} mi
+                              </span>
+                            )}
+                            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                              {service.contact} • {service.location}
+                            </span>
+                          </div>
+                        </div>
+
+                        {/* Right Compact Action Controls */}
+                        <div
+                          style={{ display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          {isOwner && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                playClickSound();
+                                handleToggleServiceOnline(service);
+                              }}
+                              title="Go Offline"
+                              aria-label="Turn service offline"
+                              style={{ width: '28px', height: '28px', borderRadius: '8px', backgroundColor: '#f0fdf4', color: '#16a34a', border: '1px solid #bbf7d0', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', padding: 0 }}
+                            >
+                              <Power style={{ width: '13px', height: '13px' }} />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              playClickSound();
+                              handleHireService(service);
+                            }}
+                            style={{ backgroundColor: '#0f172a', color: '#ffffff', border: 'none', borderRadius: '8px', padding: '6px 10px', fontSize: '11px', fontWeight: 700, cursor: 'pointer' }}
+                          >
+                            Hire
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              playClickSound();
+                              setSelectedServiceProfile(service);
+                            }}
+                            style={{ width: '28px', height: '28px', backgroundColor: '#eff6ff', color: '#2563eb', border: '1px solid #bfdbfe', borderRadius: '8px', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', padding: 0 }}
+                            title="View Full Service Profile"
+                          >
+                            <Eye style={{ width: '14px', height: '14px' }} />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+
+          </div>
+        )}
+
+        {/* Referrals Tab - Only Shows Referrals Who Joined Through User's Link */}
+        {/* Referrals Tab - Shows Only Referrals Under Search Bar, Other Features in 3-Bar Phone Menu */}
+        {activeTab === 'referrals' && (() => {
+          const approvedReferrals = joinedReferrals.filter(r => r.status === 'approved');
+          const pendingReferrals = joinedReferrals.filter(r => r.status === 'pending');
+          const defaultProfit = getSubscriptionProfitPerReferral(activeCurrency);
+          const perReferralProfit = customSubMonthlyFee > 0 ? customSubMonthlyFee : defaultProfit;
+          const totalProfitBalance = approvedReferrals.length * perReferralProfit;
+
+          return (
+            <div style={{ width: '100%', height: '100%', position: 'relative', display: 'flex', flexDirection: 'column', backgroundColor: '#f1f5f9', boxSizing: 'border-box', overflow: 'hidden' }}>
+              {/* Background Wallpaper & Blurred Icons */}
+              <div style={{ position: 'fixed', inset: 0, background: 'linear-gradient(135deg, #e2e8f0 0%, #cbd5e1 50%, #94a3b8 100%)', zIndex: 0, pointerEvents: 'none' }} />
+              <div style={{ position: 'absolute', top: '12%', left: '12%', filter: 'blur(8px)', opacity: 0.25, transform: 'rotate(-15deg)', zIndex: 1, pointerEvents: 'none' }}>
+                <Share2 style={{ width: '96px', height: '96px', color: '#0f172a' }} />
+              </div>
+              <div style={{ position: 'absolute', top: '52%', left: '74%', filter: 'blur(10px)', opacity: 0.25, transform: 'rotate(20deg)', zIndex: 1, pointerEvents: 'none' }}>
+                <ShieldCheck style={{ width: '104px', height: '104px', color: '#0f172a' }} />
+              </div>
+              <div style={{ position: 'absolute', bottom: '12%', left: '18%', filter: 'blur(9px)', opacity: 0.25, transform: 'rotate(-25deg)', zIndex: 1, pointerEvents: 'none' }}>
+                <Award style={{ width: '96px', height: '96px', color: '#0f172a' }} />
+              </div>
+
+              {/* 3-BAR PHONE MAIN MENU DRAWER MODAL */}
+              {referralsMenuOpen && (
+                <div
+                  onClick={() => {
+                    playClickSound();
+                    setReferralsMenuOpen(false);
+                  }}
+                  style={{
+                    position: 'fixed',
+                    inset: 0,
+                    backgroundColor: 'rgba(15, 23, 42, 0.7)',
+                    backdropFilter: 'blur(8px)',
+                    zIndex: 3500,
+                    display: 'flex',
+                    alignItems: 'stretch',
+                    justifyContent: 'flex-start',
+                    animation: 'fadeIn 0.2s ease-out'
+                  }}
+                >
+                  <div
+                    onClick={(e) => e.stopPropagation()}
+                    style={{
+                      width: '100%',
+                      maxWidth: '310px',
+                      backgroundColor: '#f8fafc',
+                      height: '100%',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      boxShadow: '10px 0 30px rgba(0,0,0,0.25)',
+                      animation: 'slideInLeft 0.22s cubic-bezier(0.16, 1, 0.3, 1)',
+                      boxSizing: 'border-box',
+                      overflow: 'hidden'
+                    }}
+                  >
+                    {/* Phone Menu Header Bar (Smaller & Sleeker) */}
+                    <div style={{ padding: '10px 14px', borderBottom: '1px solid #e2e8f0', display: 'flex', alignItems: 'center', justifyContent: 'space-between', background: 'linear-gradient(135deg, #0f172a 0%, #1e1b4b 60%, #312e81 100%)', color: '#ffffff', flexShrink: 0 }}>
+                      {referralsPhoneSubView === 'grid' ? (
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                          <div style={{ width: '28px', height: '28px', borderRadius: '8px', backgroundColor: 'rgba(255,255,255,0.18)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                            <Smartphone style={{ width: '15px', height: '15px', color: '#a7f3d0' }} />
+                          </div>
+                          <div>
+                            <div style={{ fontSize: '13px', fontWeight: 800, color: '#ffffff', lineHeight: 1.15 }}>Features Hub</div>
+                            <div style={{ fontSize: '10px', color: '#c4b5fd', fontWeight: 600 }}>Phone Main Menu</div>
+                          </div>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            playClickSound();
+                            setReferralsPhoneSubView('grid');
+                          }}
+                          style={{ display: 'flex', alignItems: 'center', gap: '4px', background: 'rgba(255,255,255,0.15)', border: 'none', borderRadius: '6px', padding: '4px 8px', color: '#ffffff', fontSize: '11px', fontWeight: 700, cursor: 'pointer' }}
+                        >
+                          <ChevronLeft style={{ width: '14px', height: '14px' }} />
+                          Main Menu
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          playClickSound();
+                          setReferralsMenuOpen(false);
+                        }}
+                        style={{ width: '26px', height: '26px', borderRadius: '8px', border: 'none', backgroundColor: 'rgba(255,255,255,0.15)', color: '#ffffff', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
+                        title="Close menu"
+                        aria-label="Close menu"
+                      >
+                        <X style={{ width: '14px', height: '14px' }} />
+                      </button>
+                    </div>
+
+                    {/* Phone Menu Content View (Compact) */}
+                    <div style={{ flex: 1, overflowY: 'auto', boxSizing: 'border-box' }}>
+                      {referralsPhoneSubView === 'grid' ? (
+                        /* PHONE MAIN MENU APP LAUNCHER GRID (COMPACT) */
+                        <div style={{ padding: '12px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                          {/* Mini Status & Total Profit Widget */}
+                          <div
+                            onClick={() => {
+                              playClickSound();
+                              setReferralsPhoneSubView('profit');
+                            }}
+                            style={{ background: 'linear-gradient(135deg, #0f172a 0%, #1e1b4b 55%, #065f46 100%)', borderRadius: '12px', padding: '10px 12px', color: '#ffffff', cursor: 'pointer', boxShadow: '0 4px 14px rgba(15,23,42,0.12)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', border: '1px solid rgba(255,255,255,0.15)' }}
+                          >
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                              <div style={{ width: '28px', height: '28px', borderRadius: '8px', backgroundColor: 'rgba(16, 185, 129, 0.25)', color: '#6ee7b7', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
+                                <Wallet style={{ width: '15px', height: '15px' }} />
+                              </div>
+                              <div>
+                                <div style={{ fontSize: '9px', fontWeight: 800, color: '#a7f3d0', textTransform: 'uppercase', letterSpacing: '0.02em' }}>Subscription Profit</div>
+                                <div style={{ fontSize: '15px', fontWeight: 800, color: '#ffffff', marginTop: '1px' }}>
+                                  {formatCurrencyBalance(totalProfitBalance, activeCurrency)}
+                                </div>
+                              </div>
+                            </div>
+                            <div style={{ textAlign: 'right' }}>
+                              <span style={{ fontSize: '9px', fontWeight: 700, backgroundColor: 'rgba(255,255,255,0.18)', padding: '2px 6px', borderRadius: '9999px' }}>
+                                {activeCurrency.code}
+                              </span>
+                              <div style={{ fontSize: '9px', color: '#c4b5fd', marginTop: '3px', fontWeight: 600 }}>Tap to View</div>
+                            </div>
+                          </div>
+
+                          {/* App Icon Grid (Phone Main Menu Style - Smaller) */}
+                          <div>
+                            <div style={{ fontSize: '10px', fontWeight: 800, color: '#64748b', textTransform: 'uppercase', letterSpacing: '0.05em', marginBottom: '8px', paddingLeft: '2px' }}>
+                              App Feature Launcher
+                            </div>
+
+                            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '10px 4px', justifyItems: 'center' }}>
+                              {/* 1. Invite & Share App */}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  playClickSound();
+                                  setReferralsPhoneSubView('invite');
+                                }}
+                                style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '4px', background: 'none', border: 'none', cursor: 'pointer', padding: 0, width: '100%' }}
+                              >
+                                <div style={{ width: '46px', height: '46px', borderRadius: '13px', background: 'linear-gradient(135deg, #a855f7 0%, #7c3aed 100%)', boxShadow: '0 4px 12px rgba(124, 58, 237, 0.3)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#ffffff', position: 'relative' }}>
+                                  <Share2 style={{ width: '20px', height: '20px' }} />
+                                </div>
+                                <span style={{ fontSize: '10px', fontWeight: 700, color: '#0f172a', textAlign: 'center', lineHeight: 1.15 }}>Invite &amp; Share</span>
+                                <span style={{ fontSize: '8.5px', color: '#6d28d9', fontWeight: 600 }}>Social Link</span>
+                              </button>
+
+                              {/* 2. Total Profit App */}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  playClickSound();
+                                  setReferralsPhoneSubView('profit');
+                                }}
+                                style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '4px', background: 'none', border: 'none', cursor: 'pointer', padding: 0, width: '100%' }}
+                              >
+                                <div style={{ width: '46px', height: '46px', borderRadius: '13px', background: 'linear-gradient(135deg, #10b981 0%, #059669 100%)', boxShadow: '0 4px 12px rgba(5, 150, 105, 0.3)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#ffffff', position: 'relative' }}>
+                                  <Wallet style={{ width: '20px', height: '20px' }} />
+                                </div>
+                                <span style={{ fontSize: '10px', fontWeight: 700, color: '#0f172a', textAlign: 'center', lineHeight: 1.15 }}>Total Profit</span>
+                                <span style={{ fontSize: '8.5px', color: '#059669', fontWeight: 600 }}>Earnings</span>
+                              </button>
+
+                              {/* 3. Referrals Directory App */}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  playClickSound();
+                                  setReferralsMenuOpen(false);
+                                }}
+                                style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '4px', background: 'none', border: 'none', cursor: 'pointer', padding: 0, width: '100%' }}
+                              >
+                                <div style={{ width: '46px', height: '46px', borderRadius: '13px', background: 'linear-gradient(135deg, #3b82f6 0%, #1d4ed8 100%)', boxShadow: '0 4px 12px rgba(37, 99, 235, 0.3)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#ffffff', position: 'relative' }}>
+                                  <Users style={{ width: '20px', height: '20px' }} />
+                                  <span style={{ position: 'absolute', top: '-3px', right: '-3px', backgroundColor: '#ef4444', color: '#ffffff', fontSize: '8.5px', fontWeight: 800, padding: '1px 5px', borderRadius: '9999px', border: '1.5px solid #ffffff' }}>
+                                    {joinedReferrals.length}
+                                  </span>
+                                </div>
+                                <span style={{ fontSize: '10px', fontWeight: 700, color: '#0f172a', textAlign: 'center', lineHeight: 1.15 }}>Referrals</span>
+                                <span style={{ fontSize: '8.5px', color: '#2563eb', fontWeight: 600 }}>Directory</span>
+                              </button>
+
+                              {/* 4. My Standing App */}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  playClickSound();
+                                  setReferralsPhoneSubView('standing');
+                                }}
+                                style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '4px', background: 'none', border: 'none', cursor: 'pointer', padding: 0, width: '100%' }}
+                              >
+                                <div style={{ width: '46px', height: '46px', borderRadius: '13px', background: 'linear-gradient(135deg, #f59e0b 0%, #d97706 100%)', boxShadow: '0 4px 12px rgba(217, 119, 6, 0.3)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#ffffff', position: 'relative' }}>
+                                  <ShieldCheck style={{ width: '20px', height: '20px' }} />
+                                </div>
+                                <span style={{ fontSize: '10px', fontWeight: 700, color: '#0f172a', textAlign: 'center', lineHeight: 1.15 }}>My Standing</span>
+                                <span style={{ fontSize: '8.5px', color: '#d97706', fontWeight: 600 }}>Verified</span>
+                              </button>
+
+                              {/* 5. Safety & Trust App */}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  playClickSound();
+                                  setReferralsPhoneSubView('safety');
+                                }}
+                                style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '4px', background: 'none', border: 'none', cursor: 'pointer', padding: 0, width: '100%' }}
+                              >
+                                <div style={{ width: '46px', height: '46px', borderRadius: '13px', background: 'linear-gradient(135deg, #6366f1 0%, #4338ca 100%)', boxShadow: '0 4px 12px rgba(99, 102, 241, 0.3)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#ffffff', position: 'relative' }}>
+                                  <Award style={{ width: '20px', height: '20px' }} />
+                                </div>
+                                <span style={{ fontSize: '10px', fontWeight: 700, color: '#0f172a', textAlign: 'center', lineHeight: 1.15 }}>Safety &amp; Trust</span>
+                                <span style={{ fontSize: '8.5px', color: '#4f46e5', fontWeight: 600 }}>Self-Funded</span>
+                              </button>
+
+                              {/* 6. Edit Sub Fee App */}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  playClickSound();
+                                  setTempFeeInput(String(perReferralProfit));
+                                  setSubscriptionFeeModalOpen(true);
+                                }}
+                                style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '4px', background: 'none', border: 'none', cursor: 'pointer', padding: 0, width: '100%' }}
+                              >
+                                <div style={{ width: '46px', height: '46px', borderRadius: '13px', background: 'linear-gradient(135deg, #06b6d4 0%, #0891b2 100%)', boxShadow: '0 4px 12px rgba(8, 145, 178, 0.3)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#ffffff', position: 'relative' }}>
+                                  <Coins style={{ width: '20px', height: '20px' }} />
+                                </div>
+                                <span style={{ fontSize: '10px', fontWeight: 700, color: '#0f172a', textAlign: 'center', lineHeight: 1.15 }}>Set Sub Fee</span>
+                                <span style={{ fontSize: '8.5px', color: '#0891b2', fontWeight: 600 }}>Monthly Rate</span>
+                              </button>
+
+                              {/* 7. Copy Invite Link App */}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  playClickSound();
+                                  handleCopyInviteLink();
+                                }}
+                                style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '4px', background: 'none', border: 'none', cursor: 'pointer', padding: 0, width: '100%' }}
+                              >
+                                <div style={{ width: '46px', height: '46px', borderRadius: '13px', background: copiedInviteLink ? 'linear-gradient(135deg, #10b981 0%, #059669 100%)' : 'linear-gradient(135deg, #ec4899 0%, #db2777 100%)', boxShadow: '0 4px 12px rgba(219, 39, 119, 0.3)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#ffffff', position: 'relative' }}>
+                                  {copiedInviteLink ? <Check style={{ width: '20px', height: '20px' }} /> : <Copy style={{ width: '20px', height: '20px' }} />}
+                                </div>
+                                <span style={{ fontSize: '10px', fontWeight: 700, color: '#0f172a', textAlign: 'center', lineHeight: 1.15 }}>{copiedInviteLink ? 'Copied!' : 'Copy Link'}</span>
+                                <span style={{ fontSize: '8.5px', color: '#db2777', fontWeight: 600 }}>1-Tap</span>
+                              </button>
+
+                              {/* 8. Quick Share App */}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  playClickSound();
+                                  handleNativeShareInviteLink();
+                                }}
+                                style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '4px', background: 'none', border: 'none', cursor: 'pointer', padding: 0, width: '100%' }}
+                              >
+                                <div style={{ width: '46px', height: '46px', borderRadius: '13px', background: 'linear-gradient(135deg, #22c55e 0%, #16a34a 100%)', boxShadow: '0 4px 12px rgba(22, 163, 74, 0.3)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#ffffff', position: 'relative' }}>
+                                  <Link2 style={{ width: '20px', height: '20px' }} />
+                                </div>
+                                <span style={{ fontSize: '10px', fontWeight: 700, color: '#0f172a', textAlign: 'center', lineHeight: 1.15 }}>Quick Share</span>
+                                <span style={{ fontSize: '8.5px', color: '#16a34a', fontWeight: 600 }}>Socials</span>
+                              </button>
+
+                              {/* 9. Platform Safety & Info App */}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  playClickSound();
+                                  setActiveFeatureInfo('referrals');
+                                }}
+                                style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '4px', background: 'none', border: 'none', cursor: 'pointer', padding: 0, width: '100%' }}
+                              >
+                                <div style={{ width: '46px', height: '46px', borderRadius: '13px', background: 'linear-gradient(135deg, #64748b 0%, #334155 100%)', boxShadow: '0 4px 12px rgba(51, 65, 85, 0.3)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#ffffff', position: 'relative' }}>
+                                  <Info style={{ width: '20px', height: '20px' }} />
+                                </div>
+                                <span style={{ fontSize: '10px', fontWeight: 700, color: '#0f172a', textAlign: 'center', lineHeight: 1.15 }}>About App</span>
+                                <span style={{ fontSize: '8.5px', color: '#475569', fontWeight: 600 }}>Safety</span>
+                              </button>
+
+                              {/* 10. Bank Transfer Details App */}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  playClickSound();
+                                  setBankDetailsFeedback(null);
+                                  setReferralsPhoneSubView('bank');
+                                }}
+                                style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '4px', background: 'none', border: 'none', cursor: 'pointer', padding: 0, width: '100%' }}
+                              >
+                                <div style={{ width: '46px', height: '46px', borderRadius: '13px', background: 'linear-gradient(135deg, #0d9488 0%, #0f766e 100%)', boxShadow: '0 4px 12px rgba(13, 148, 136, 0.32)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#ffffff', position: 'relative' }}>
+                                  <Landmark style={{ width: '20px', height: '20px' }} />
+                                  {savedBankDetails && (
+                                    <span style={{ position: 'absolute', top: '-3px', right: '-3px', backgroundColor: '#10b981', color: '#ffffff', fontSize: '8px', fontWeight: 800, width: '15px', height: '15px', borderRadius: '9999px', border: '1.5px solid #ffffff', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                                      <Check style={{ width: '9px', height: '9px' }} />
+                                    </span>
+                                  )}
+                                </div>
+                                <span style={{ fontSize: '10px', fontWeight: 700, color: '#0f172a', textAlign: 'center', lineHeight: 1.15 }}>Bank Transfer</span>
+                                <span style={{ fontSize: '8.5px', color: '#0f766e', fontWeight: 600 }}>{savedBankDetails ? 'Saved' : 'Add Details'}</span>
+                              </button>
+                            </div>
+                          </div>
+
+                          {/* Quick Bottom Card: Referrals Directory Direct Link (Compact) */}
+                          <div style={{ backgroundColor: '#ffffff', borderRadius: '12px', padding: '10px 12px', border: '1px solid #e2e8f0', boxShadow: '0 2px 8px rgba(0,0,0,0.03)', display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                              <div style={{ fontSize: '11px', fontWeight: 800, color: '#0f172a' }}>Joined Members</div>
+                              <span style={{ fontSize: '9px', fontWeight: 800, backgroundColor: '#dbeafe', color: '#1d4ed8', padding: '1px 6px', borderRadius: '9999px' }}>
+                                {joinedReferrals.length} Total
+                              </span>
+                            </div>
+                            <p style={{ fontSize: '10px', color: '#64748b', margin: 0, lineHeight: 1.35 }}>
+                              Review face selfies &amp; government ID documents, check subscription countdown timers, and freeze/unfreeze accounts under the search bar.
+                            </p>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                playClickSound();
+                                setReferralsMenuOpen(false);
+                              }}
+                              style={{ width: '100%', backgroundColor: '#2563eb', color: '#ffffff', border: 'none', borderRadius: '8px', padding: '7px 10px', fontSize: '11px', fontWeight: 700, cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '5px' }}
+                            >
+                              <Users style={{ width: '13px', height: '13px' }} /> View Referrals Under Search Bar
+                            </button>
+                          </div>
+                        </div>
+                      ) : referralsPhoneSubView === 'invite' ? (
+                        /* INVITE LINK & SOCIAL SHARING SUB-VIEW (INSIDE PHONE MENU - COMPACT) */
+                        <div style={{ padding: '12px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                            <div style={{ width: '26px', height: '26px', borderRadius: '8px', backgroundColor: '#fae8ff', color: '#a21caf', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                              <Share2 style={{ width: '14px', height: '14px' }} />
+                            </div>
+                            <div>
+                              <h3 style={{ fontSize: '12px', fontWeight: 800, color: '#0f172a', margin: 0 }}>Invite Link &amp; Sharing</h3>
+                              <p style={{ fontSize: '10px', color: '#6d28d9', margin: 0 }}>Build your network with your unique link</p>
+                            </div>
+                          </div>
+
+                          <div style={{ backgroundColor: '#ffffff', borderRadius: '12px', padding: '10px', border: '1px solid #ddd6fe', boxShadow: '0 2px 8px rgba(124, 58, 237, 0.06)', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                            <div style={{ fontSize: '9px', fontWeight: 800, color: '#6d28d9', textTransform: 'uppercase' }}>Your Personal Invite Link</div>
+                            <div style={{ fontSize: '11px', color: '#334155', backgroundColor: '#f8fafc', padding: '6px 8px', borderRadius: '6px', border: '1px solid #cbd5e1', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                              {referralLinkHidden ? '••••••••••••••••••••••••••••••••' : userReferralInviteUrl}
+                            </div>
+                            <div style={{ display: 'flex', gap: '5px' }}>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  playClickSound();
+                                  setReferralLinkHidden(h => {
+                                    const next = !h;
+                                    localStorage.setItem('osm_ref_link_hidden', String(next));
+                                    return next;
+                                  });
+                                }}
+                                style={{ backgroundColor: '#f1f5f9', color: '#475569', border: '1px solid #cbd5e1', borderRadius: '6px', padding: '6px 8px', fontSize: '10px', fontWeight: 700, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '3px' }}
+                              >
+                                {referralLinkHidden ? <Eye style={{ width: '12px', height: '12px' }} /> : <EyeOff style={{ width: '12px', height: '12px' }} />}
+                                {referralLinkHidden ? 'Reveal' : 'Hide'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  playClickSound();
+                                  handleCopyInviteLink();
+                                }}
+                                style={{ flex: 1, backgroundColor: copiedInviteLink ? '#059669' : '#7c3aed', color: '#ffffff', border: 'none', borderRadius: '6px', padding: '6px 10px', fontSize: '11px', fontWeight: 700, cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '4px' }}
+                              >
+                                {copiedInviteLink ? <><Check style={{ width: '12px', height: '12px' }} /> Copied</> : <><Copy style={{ width: '12px', height: '12px' }} /> Copy Link</>}
+                              </button>
+                            </div>
+                          </div>
+
+                          {/* Social Media Sharing Channels (Compact) */}
+                          <div style={{ backgroundColor: '#ffffff', borderRadius: '12px', padding: '10px', border: '1px solid #e2e8f0', boxShadow: '0 2px 8px rgba(0,0,0,0.03)', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                            <div style={{ fontSize: '11px', fontWeight: 800, color: '#0f172a' }}>1-Tap Social Share Channels:</div>
+                            {(() => {
+                              const encodedUrl = encodeURIComponent(userReferralInviteUrl);
+                              const shareText = encodeURIComponent('Join my trusted network and verify your account via my referral link:');
+                              const socialLinks = [
+                                { name: 'WhatsApp', href: `https://wa.me/?text=${shareText}%20${encodedUrl}`, bg: '#25D366' },
+                                { name: 'Facebook', href: `https://www.facebook.com/sharer/sharer.php?u=${encodedUrl}`, bg: '#1877F2' },
+                                { name: 'X', href: `https://twitter.com/intent/tweet?text=${shareText}&url=${encodedUrl}`, bg: '#0f172a' },
+                                { name: 'LinkedIn', href: `https://www.linkedin.com/sharing/share-offsite/?url=${encodedUrl}`, bg: '#0A66C2' },
+                                { name: 'Telegram', href: `https://t.me/share/url?url=${encodedUrl}&text=${shareText}`, bg: '#26A5E4' },
+                                { name: 'Email', href: `mailto:?subject=${encodeURIComponent('Join my network')}&body=${shareText}%20${encodedUrl}`, bg: '#64748b' }
+                              ];
+                              return (
+                                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '6px' }}>
+                                  {socialLinks.map((s) => (
+                                    <a
+                                      key={s.name}
+                                      href={s.href}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      onClick={() => playClickSound()}
+                                      style={{ backgroundColor: s.bg, color: '#ffffff', borderRadius: '8px', padding: '6px 4px', textAlign: 'center', fontSize: '9.5px', fontWeight: 700, textDecoration: 'none', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
+                                    >
+                                      {s.name}
+                                    </a>
+                                  ))}
+                                </div>
+                              );
+                            })()}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                playClickSound();
+                                handleNativeShareInviteLink();
+                              }}
+                              style={{ width: '100%', backgroundColor: '#ede9fe', color: '#6d28d9', border: '1px solid #ddd6fe', borderRadius: '8px', padding: '7px 10px', fontSize: '11px', fontWeight: 700, cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '5px' }}
+                            >
+                              <Share2 style={{ width: '13px', height: '13px' }} /> Open System Share Menu
+                            </button>
+                          </div>
+                        </div>
+                      ) : referralsPhoneSubView === 'profit' ? (
+                        /* SUBSCRIPTION PROFIT & FEE SUB-VIEW (INSIDE PHONE MENU - COMPACT) */
+                        <div style={{ padding: '12px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                            <div style={{ width: '26px', height: '26px', borderRadius: '8px', backgroundColor: '#dcfce7', color: '#15803d', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                              <Wallet style={{ width: '14px', height: '14px' }} />
+                            </div>
+                            <div>
+                              <h3 style={{ fontSize: '12px', fontWeight: 800, color: '#0f172a', margin: 0 }}>Subscription Total Profit</h3>
+                              <p style={{ fontSize: '10px', color: '#059669', margin: 0 }}>Manage earnings &amp; monthly subscription fee</p>
+                            </div>
+                          </div>
+
+                          <div style={{ background: 'linear-gradient(135deg, #0f172a 0%, #312e81 58%, #047857 100%)', color: '#ffffff', borderRadius: '14px', padding: '14px 16px', boxShadow: '0 8px 20px rgba(15, 23, 42, 0.18)', border: '1px solid rgba(255,255,255,0.16)', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                              <div>
+                                <div style={{ fontSize: '9px', fontWeight: 800, color: '#c4b5fd', textTransform: 'uppercase' }}>Current Balance</div>
+                                <div style={{ fontSize: '20px', fontWeight: 800, color: '#ffffff', marginTop: '1px' }}>
+                                  {formatCurrencyBalance(totalProfitBalance, activeCurrency)}
+                                </div>
+                              </div>
+                              <span style={{ fontSize: '10px', fontWeight: 800, backgroundColor: 'rgba(255,255,255,0.2)', padding: '3px 8px', borderRadius: '9999px' }}>
+                                {activeCurrency.code}
+                              </span>
+                            </div>
+
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', borderTop: '1px solid rgba(255,255,255,0.15)', paddingTop: '8px', fontSize: '10px', color: '#e2e8f0' }}>
+                              <span>Rate: <strong style={{ color: '#a7f3d0' }}>+{formatCurrencyBalance(perReferralProfit, activeCurrency)}</strong>/sub</span>
+                              <span>Approved: <strong style={{ color: '#6ee7b7' }}>{approvedReferrals.length}</strong></span>
+                            </div>
+                          </div>
+
+                          <div style={{ backgroundColor: '#ffffff', borderRadius: '12px', padding: '10px', border: '1px solid #e2e8f0', boxShadow: '0 2px 8px rgba(0,0,0,0.03)', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                            <div style={{ fontSize: '11px', fontWeight: 800, color: '#0f172a' }}>Annual Profit Projections:</div>
+                            <div style={{ backgroundColor: '#f0fdf4', padding: '8px 10px', borderRadius: '8px', border: '1px solid #bbf7d0', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                              <span style={{ fontSize: '10px', fontWeight: 700, color: '#166534' }}>12-Mo Projected</span>
+                              <strong style={{ fontSize: '12px', color: '#15803d' }}>
+                                {formatCurrencyBalance(totalProfitBalance * 12, activeCurrency)}/yr
+                              </strong>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                playClickSound();
+                                setTempFeeInput(String(perReferralProfit));
+                                setSubscriptionFeeModalOpen(true);
+                              }}
+                              style={{ width: '100%', backgroundColor: '#059669', color: '#ffffff', border: 'none', borderRadius: '8px', padding: '8px 10px', fontSize: '11px', fontWeight: 700, cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '5px' }}
+                            >
+                              <Coins style={{ width: '13px', height: '13px' }} /> Customize Monthly Sub Fee
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                playClickSound();
+                                setBankDetailsFeedback(null);
+                                setReferralsPhoneSubView('bank');
+                              }}
+                              style={{ width: '100%', backgroundColor: '#f0fdfa', color: '#0f766e', border: '1px solid #99f6e4', borderRadius: '8px', padding: '8px 10px', fontSize: '11px', fontWeight: 700, cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '5px' }}
+                            >
+                              <Landmark style={{ width: '13px', height: '13px' }} /> {savedBankDetails ? 'View Bank Transfer Details' : 'Add Bank Transfer Details'}
+                            </button>
+                          </div>
+                        </div>
+                      ) : referralsPhoneSubView === 'bank' ? (
+                        /* BANK TRANSFER DETAILS SUB-VIEW (INSIDE PHONE MENU - COMPACT) */
+                        <div style={{ padding: '12px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                            <div style={{ width: '26px', height: '26px', borderRadius: '8px', backgroundColor: '#ccfbf1', color: '#0f766e', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                              <Landmark style={{ width: '14px', height: '14px' }} />
+                            </div>
+                            <div>
+                              <h3 style={{ fontSize: '12px', fontWeight: 800, color: '#0f172a', margin: 0 }}>Bank Transfer Details</h3>
+                              <p style={{ fontSize: '10px', color: '#0f766e', margin: 0 }}>Private payout account ({activeCurrency.code})</p>
+                            </div>
+                          </div>
+
+                          {bankDetailsFeedback && (
+                            <div style={{
+                              backgroundColor: bankDetailsFeedback.type === 'success' ? '#ecfdf5' : '#fef2f2',
+                              color: bankDetailsFeedback.type === 'success' ? '#047857' : '#dc2626',
+                              border: `1px solid ${bankDetailsFeedback.type === 'success' ? '#a7f3d0' : '#fecaca'}`,
+                              borderRadius: '8px',
+                              padding: '7px 10px',
+                              fontSize: '10px',
+                              fontWeight: 700,
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: '6px'
+                            }}>
+                              {bankDetailsFeedback.type === 'success' ? <CheckCircle2 style={{ width: '13px', height: '13px', flexShrink: 0 }} /> : <AlertCircle style={{ width: '13px', height: '13px', flexShrink: 0 }} />}
+                              <span>{bankDetailsFeedback.text}</span>
+                            </div>
+                          )}
+
+                          {!currentUid ? (
+                            <div style={{ backgroundColor: '#ffffff', borderRadius: '12px', padding: '14px', border: '1px solid #e2e8f0', textAlign: 'center', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                              <Lock style={{ width: '24px', height: '24px', color: '#94a3b8', margin: '0 auto' }} />
+                              <div style={{ fontSize: '11px', fontWeight: 800, color: '#0f172a' }}>Sign In Required</div>
+                              <p style={{ fontSize: '10px', color: '#64748b', margin: 0, lineHeight: 1.4 }}>
+                                Sign in on your Profile to securely save and manage your private bank transfer details.
+                              </p>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  playClickSound();
+                                  setReferralsMenuOpen(false);
+                                  setActiveTab('profile');
+                                }}
+                                style={{ width: '100%', backgroundColor: '#2563eb', color: '#ffffff', border: 'none', borderRadius: '8px', padding: '8px 10px', fontSize: '11px', fontWeight: 700, cursor: 'pointer' }}
+                              >
+                                Go to Profile
+                              </button>
+                            </div>
+                          ) : isLoadingBankDetails ? (
+                            <div style={{ backgroundColor: '#ffffff', borderRadius: '12px', padding: '20px', border: '1px solid #e2e8f0', textAlign: 'center', color: '#64748b', fontSize: '11px', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px' }}>
+                              <Loader2 style={{ width: '14px', height: '14px', animation: 'spin 1s linear infinite' }} /> Loading bank details...
+                            </div>
+                          ) : savedBankDetails && !isEditingBankDetails ? (
+                            <div style={{ backgroundColor: '#ffffff', borderRadius: '12px', padding: '12px', border: '1px solid #99f6e4', boxShadow: '0 2px 10px rgba(13, 148, 136, 0.08)', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' }}>
+                                <span style={{ fontSize: '12px', fontWeight: 800, color: '#0f172a' }}>{savedBankDetails.bankName}</span>
+                                <span style={{ backgroundColor: '#ccfbf1', color: '#0f766e', fontSize: '9px', fontWeight: 800, padding: '2px 7px', borderRadius: '9999px' }}>
+                                  {savedBankDetails.accountType || 'Checking'} • {savedBankDetails.currencyCode || activeCurrency.code}
+                                </span>
+                              </div>
+
+                              <div style={{ display: 'flex', flexDirection: 'column', gap: '5px', fontSize: '10.5px', color: '#334155', backgroundColor: '#f8fafc', borderRadius: '8px', padding: '8px 10px', border: '1px solid #e2e8f0' }}>
+                                <div>
+                                  <span style={{ color: '#64748b', fontWeight: 600 }}>Account Holder: </span>
+                                  <strong style={{ color: '#0f172a' }}>{savedBankDetails.accountHolderName}</strong>
+                                </div>
+                                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' }}>
+                                  <div>
+                                    <span style={{ color: '#64748b', fontWeight: 600 }}>Account No: </span>
+                                    <strong style={{ color: '#0f172a', letterSpacing: '0.03em' }}>
+                                      {showFullBankAccountNumber
+                                        ? savedBankDetails.accountNumber
+                                        : savedBankDetails.accountNumber.length > 4
+                                          ? `${'•'.repeat(Math.min(8, savedBankDetails.accountNumber.length - 4))}${savedBankDetails.accountNumber.slice(-4)}`
+                                          : '••••'}
+                                    </strong>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      playClickSound();
+                                      setShowFullBankAccountNumber(v => !v);
+                                    }}
+                                    style={{ border: 'none', background: '#e2e8f0', color: '#334155', borderRadius: '6px', padding: '3px 6px', fontSize: '9px', fontWeight: 700, cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '3px' }}
+                                  >
+                                    {showFullBankAccountNumber ? <EyeOff style={{ width: '11px', height: '11px' }} /> : <Eye style={{ width: '11px', height: '11px' }} />}
+                                    {showFullBankAccountNumber ? 'Hide' : 'Show'}
+                                  </button>
+                                </div>
+                                {savedBankDetails.routingOrBranchCode && (
+                                  <div>
+                                    <span style={{ color: '#64748b', fontWeight: 600 }}>Branch / Routing: </span>
+                                    <strong style={{ color: '#0f172a' }}>{savedBankDetails.routingOrBranchCode}</strong>
+                                  </div>
+                                )}
+                                {savedBankDetails.swiftOrIban && (
+                                  <div>
+                                    <span style={{ color: '#64748b', fontWeight: 600 }}>SWIFT / IBAN: </span>
+                                    <strong style={{ color: '#0f172a' }}>{savedBankDetails.swiftOrIban}</strong>
+                                  </div>
+                                )}
+                                {savedBankDetails.payoutNote && (
+                                  <div>
+                                    <span style={{ color: '#64748b', fontWeight: 600 }}>Reference: </span>
+                                    <span style={{ color: '#0f172a' }}>{savedBankDetails.payoutNote}</span>
+                                  </div>
+                                )}
+                              </div>
+
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '5px', fontSize: '9.5px', color: '#059669', fontWeight: 700 }}>
+                                <Lock style={{ width: '11px', height: '11px', flexShrink: 0 }} />
+                                <span>Private to your account only</span>
+                              </div>
+
+                              <div style={{ display: 'flex', gap: '6px', paddingTop: '2px' }}>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    playClickSound();
+                                    setBankDetailsFeedback(null);
+                                    setIsEditingBankDetails(true);
+                                  }}
+                                  style={{ flex: 1, backgroundColor: '#0f766e', color: '#ffffff', border: 'none', borderRadius: '8px', padding: '7px 10px', fontSize: '11px', fontWeight: 700, cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '4px' }}
+                                >
+                                  <Edit3 style={{ width: '12px', height: '12px' }} /> Edit Details
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isSavingBankDetails}
+                                  onClick={() => {
+                                    playClickSound();
+                                    handleDeleteBankDetails();
+                                  }}
+                                  style={{ backgroundColor: '#fef2f2', color: '#dc2626', border: '1px solid #fecaca', borderRadius: '8px', padding: '7px 10px', fontSize: '11px', fontWeight: 700, cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '4px' }}
+                                  title="Remove saved bank transfer details"
+                                >
+                                  <Trash2 style={{ width: '12px', height: '12px' }} />
+                                </button>
+                              </div>
+                            </div>
+                          ) : (
+                            <form
+                              onSubmit={handleSaveBankDetails}
+                              style={{ backgroundColor: '#ffffff', borderRadius: '12px', padding: '10px', border: '1px solid #e2e8f0', boxShadow: '0 2px 8px rgba(0,0,0,0.03)', display: 'flex', flexDirection: 'column', gap: '8px' }}
+                            >
+                              <div style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
+                                <label style={{ fontSize: '9.5px', fontWeight: 800, color: '#475569', textTransform: 'uppercase' }}>Account Holder Name *</label>
+                                <input
+                                  type="text"
+                                  required
+                                  maxLength={128}
+                                  value={bankHolderName}
+                                  onChange={(e) => setBankHolderName(e.target.value)}
+                                  placeholder="Full legal name on account"
+                                  style={{ width: '100%', boxSizing: 'border-box', padding: '7px 9px', borderRadius: '7px', border: '1px solid #cbd5e1', fontSize: '11px', color: '#0f172a', outline: 'none' }}
+                                />
+                              </div>
+
+                              <div style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
+                                <label style={{ fontSize: '9.5px', fontWeight: 800, color: '#475569', textTransform: 'uppercase' }}>Bank Name *</label>
+                                <input
+                                  type="text"
+                                  required
+                                  maxLength={128}
+                                  value={bankNameInput}
+                                  onChange={(e) => setBankNameInput(e.target.value)}
+                                  placeholder="e.g. FNB, Chase, Barclays"
+                                  style={{ width: '100%', boxSizing: 'border-box', padding: '7px 9px', borderRadius: '7px', border: '1px solid #cbd5e1', fontSize: '11px', color: '#0f172a', outline: 'none' }}
+                                />
+                              </div>
+
+                              <div style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
+                                <label style={{ fontSize: '9.5px', fontWeight: 800, color: '#475569', textTransform: 'uppercase' }}>Account Number *</label>
+                                <input
+                                  type="text"
+                                  required
+                                  maxLength={64}
+                                  value={bankAccountNumber}
+                                  onChange={(e) => setBankAccountNumber(e.target.value)}
+                                  placeholder="Enter bank account number"
+                                  style={{ width: '100%', boxSizing: 'border-box', padding: '7px 9px', borderRadius: '7px', border: '1px solid #cbd5e1', fontSize: '11px', color: '#0f172a', outline: 'none' }}
+                                />
+                              </div>
+
+                              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px' }}>
+                                <div style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
+                                  <label style={{ fontSize: '9.5px', fontWeight: 800, color: '#475569', textTransform: 'uppercase' }}>Account Type</label>
+                                  <select
+                                    value={bankAccountType}
+                                    onChange={(e) => setBankAccountType(e.target.value)}
+                                    style={{ width: '100%', boxSizing: 'border-box', padding: '7px 6px', borderRadius: '7px', border: '1px solid #cbd5e1', fontSize: '11px', color: '#0f172a', backgroundColor: '#ffffff', outline: 'none' }}
+                                  >
+                                    <option value="Checking">Checking</option>
+                                    <option value="Savings">Savings</option>
+                                    <option value="Current">Current</option>
+                                    <option value="Business">Business</option>
+                                  </select>
+                                </div>
+
+                                <div style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
+                                  <label style={{ fontSize: '9.5px', fontWeight: 800, color: '#475569', textTransform: 'uppercase' }}>Branch / Routing</label>
+                                  <input
+                                    type="text"
+                                    maxLength={32}
+                                    value={bankRoutingCode}
+                                    onChange={(e) => setBankRoutingCode(e.target.value)}
+                                    placeholder="Optional code"
+                                    style={{ width: '100%', boxSizing: 'border-box', padding: '7px 8px', borderRadius: '7px', border: '1px solid #cbd5e1', fontSize: '11px', color: '#0f172a', outline: 'none' }}
+                                  />
+                                </div>
+                              </div>
+
+                              <div style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
+                                <label style={{ fontSize: '9.5px', fontWeight: 800, color: '#475569', textTransform: 'uppercase' }}>SWIFT / BIC or IBAN (Optional)</label>
+                                <input
+                                  type="text"
+                                  maxLength={64}
+                                  value={bankSwiftIban}
+                                  onChange={(e) => setBankSwiftIban(e.target.value)}
+                                  placeholder="For international transfers"
+                                  style={{ width: '100%', boxSizing: 'border-box', padding: '7px 9px', borderRadius: '7px', border: '1px solid #cbd5e1', fontSize: '11px', color: '#0f172a', outline: 'none' }}
+                                />
+                              </div>
+
+                              <div style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
+                                <label style={{ fontSize: '9.5px', fontWeight: 800, color: '#475569', textTransform: 'uppercase' }}>Transfer Reference (Optional)</label>
+                                <input
+                                  type="text"
+                                  maxLength={200}
+                                  value={bankPayoutNote}
+                                  onChange={(e) => setBankPayoutNote(e.target.value)}
+                                  placeholder="e.g. Referral payout reference"
+                                  style={{ width: '100%', boxSizing: 'border-box', padding: '7px 9px', borderRadius: '7px', border: '1px solid #cbd5e1', fontSize: '11px', color: '#0f172a', outline: 'none' }}
+                                />
+                              </div>
+
+                              <div style={{ fontSize: '9.5px', color: '#64748b', display: 'flex', alignItems: 'center', gap: '5px' }}>
+                                <Lock style={{ width: '11px', height: '11px', color: '#0f766e', flexShrink: 0 }} />
+                                <span>Saved privately for {activeCurrency.countryName} ({activeCurrency.code})</span>
+                              </div>
+
+                              <div style={{ display: 'flex', gap: '6px', paddingTop: '2px' }}>
+                                {savedBankDetails && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      playClickSound();
+                                      setBankHolderName(savedBankDetails.accountHolderName || '');
+                                      setBankNameInput(savedBankDetails.bankName || '');
+                                      setBankAccountNumber(savedBankDetails.accountNumber || '');
+                                      setBankAccountType(savedBankDetails.accountType || 'Checking');
+                                      setBankRoutingCode(savedBankDetails.routingOrBranchCode || '');
+                                      setBankSwiftIban(savedBankDetails.swiftOrIban || '');
+                                      setBankPayoutNote(savedBankDetails.payoutNote || '');
+                                      setIsEditingBankDetails(false);
+                                      setBankDetailsFeedback(null);
+                                    }}
+                                    style={{ backgroundColor: '#f1f5f9', color: '#475569', border: '1px solid #cbd5e1', borderRadius: '8px', padding: '8px 10px', fontSize: '11px', fontWeight: 700, cursor: 'pointer' }}
+                                  >
+                                    Cancel
+                                  </button>
+                                )}
+                                <button
+                                  type="submit"
+                                  disabled={isSavingBankDetails}
+                                  style={{ flex: 1, backgroundColor: '#0f766e', color: '#ffffff', border: 'none', borderRadius: '8px', padding: '8px 10px', fontSize: '11px', fontWeight: 700, cursor: isSavingBankDetails ? 'wait' : 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '5px', opacity: isSavingBankDetails ? 0.75 : 1 }}
+                                >
+                                  {isSavingBankDetails ? <Loader2 style={{ width: '13px', height: '13px', animation: 'spin 1s linear infinite' }} /> : <CheckCircle2 style={{ width: '13px', height: '13px' }} />}
+                                  {isSavingBankDetails ? 'Saving...' : 'Save Bank Details'}
+                                </button>
+                              </div>
+                            </form>
+                          )}
+                        </div>
+                      ) : referralsPhoneSubView === 'standing' ? (
+                        /* MY STANDING SUB-VIEW (INSIDE PHONE MENU - COMPACT) */
+                        <div style={{ padding: '12px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                            <div style={{ width: '26px', height: '26px', borderRadius: '8px', backgroundColor: '#fef3c7', color: '#b45309', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                              <ShieldCheck style={{ width: '14px', height: '14px' }} />
+                            </div>
+                            <div>
+                              <h3 style={{ fontSize: '12px', fontWeight: 800, color: '#0f172a', margin: 0 }}>My Referral Standing</h3>
+                              <p style={{ fontSize: '10px', color: '#b45309', margin: 0 }}>Your authenticity and security profile</p>
+                            </div>
+                          </div>
+
+                          <div style={{ backgroundColor: '#ffffff', borderRadius: '12px', padding: '12px', border: '1px solid #fef08a', background: 'linear-gradient(135deg, #ffffff 0%, #fefce8 100%)', boxShadow: '0 2px 8px rgba(234, 179, 8, 0.06)', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                              <span style={{ fontSize: '11px', fontWeight: 800, color: '#0f172a' }}>Account Standing</span>
+                              <span style={{ backgroundColor: '#dcfce7', color: '#15803d', fontSize: '10px', fontWeight: 800, padding: '2px 7px', borderRadius: '9999px', display: 'inline-flex', alignItems: 'center', gap: '3px' }}>
+                                <CheckCircle2 style={{ width: '11px', height: '11px' }} /> Verified Member
+                              </span>
+                            </div>
+                            <div style={{ fontSize: '11px', color: '#475569' }}>
+                              <strong>Referrer:</strong> {userProfile?.referredBy ? userProfile.referredBy : 'Direct Platform Registration'}
+                            </div>
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', paddingTop: '6px', borderTop: '1px solid #fef08a', fontSize: '10px', color: '#475569' }}>
+                              <div>Face Selfie: <strong style={{ color: userProfile?.selfieUrl ? '#059669' : '#dc2626' }}>{userProfile?.selfieUrl ? 'Uploaded & Verified' : 'None'}</strong></div>
+                              <div>ID Document: <strong style={{ color: userProfile?.idDocumentUploaded ? '#059669' : '#dc2626' }}>{userProfile?.idDocumentUploaded ? 'Uploaded & Protected' : 'Pending'}</strong></div>
+                              <div>Protection: <strong style={{ color: userProfile?.isLocked ? '#dc2626' : '#059669' }}>{userProfile?.isLocked ? 'Frozen' : 'Active & Safe'}</strong></div>
+                            </div>
+                          </div>
+                        </div>
+                      ) : (
+                        /* SAFETY & TRUST SUB-VIEW (INSIDE PHONE MENU - COMPACT) */
+                        <div style={{ padding: '12px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                            <div style={{ width: '26px', height: '26px', borderRadius: '8px', backgroundColor: '#ede9fe', color: '#6d28d9', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                              <Award style={{ width: '14px', height: '14px' }} />
+                            </div>
+                            <div>
+                              <h3 style={{ fontSize: '12px', fontWeight: 800, color: '#0f172a', margin: 0 }}>Safety &amp; Trust Policies</h3>
+                              <p style={{ fontSize: '10px', color: '#6d28d9', margin: 0 }}>100% Self-Funded Platform Guarantee</p>
+                            </div>
+                          </div>
+
+                          <div style={{ backgroundColor: '#ffffff', borderRadius: '12px', padding: '12px', border: '1px solid #e2e8f0', boxShadow: '0 2px 8px rgba(0,0,0,0.03)', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                            <h4 style={{ fontSize: '11px', fontWeight: 800, color: '#0f172a', margin: 0 }}>
+                              Self-Funded, Safe &amp; Trusted Network
+                            </h4>
+                            <p style={{ fontSize: '10px', color: '#475569', margin: 0, lineHeight: 1.45 }}>
+                              NewGiGs is an independently developed, self-funded community network. We operate without predatory venture capital, never sell your data, and do not take platform commission fees from your referral subscription earnings.
+                            </p>
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', paddingTop: '6px', borderTop: '1px solid #f1f5f9', fontSize: '9.5px', color: '#64748b' }}>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '5px' }}>
+                                <Check style={{ width: '12px', height: '12px', color: '#059669', flexShrink: 0 }} />
+                                <span>Government ID &amp; selfies are solely visible to your direct verified referrer.</span>
+                              </div>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '5px' }}>
+                                <Check style={{ width: '12px', height: '12px', color: '#059669', flexShrink: 0 }} />
+                                <span>Zero subscription cuts or hidden fees taken from your monthly earnings.</span>
+                              </div>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '5px' }}>
+                                <Check style={{ width: '12px', height: '12px', color: '#059669', flexShrink: 0 }} />
+                                <span>Direct referrer freeze and unfreeze protection keeps the network genuine.</span>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Phone Menu Drawer Footer (Compact) */}
+                    <div style={{ padding: '10px 14px', borderTop: '1px solid #e2e8f0', backgroundColor: '#f1f5f9', display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexShrink: 0 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '5px', fontSize: '10px', color: '#059669', fontWeight: 700 }}>
+                        <ShieldCheck style={{ width: '13px', height: '13px' }} />
+                        Safe &amp; Trusted Platform
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          playClickSound();
+                          setReferralsMenuOpen(false);
+                        }}
+                        style={{ padding: '5px 12px', backgroundColor: '#0f172a', color: '#ffffff', border: 'none', borderRadius: '6px', fontSize: '10px', fontWeight: 700, cursor: 'pointer' }}
+                      >
+                        Close
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* FIXED TOP HEADER WITH 3-BAR MENU BUTTON & SEARCH BAR */}
+              <div style={{ position: 'relative', zIndex: 10, width: '100%', padding: '14px 16px 12px 16px', backgroundColor: 'rgba(241, 245, 249, 0.94)', backdropFilter: 'blur(12px)', borderBottom: '1px solid rgba(226, 232, 240, 0.8)', boxSizing: 'border-box', flexShrink: 0 }}>
+                <div style={{ maxWidth: '600px', margin: '0 auto', width: '100%', display: 'flex', flexDirection: 'column', gap: '10px', boxSizing: 'border-box' }}>
+                  {/* Top Row: 3-Bar Menu + Search Input + Info */}
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', width: '100%' }}>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        playClickSound();
+                        setReferralsPhoneSubView('grid');
+                        setReferralsMenuOpen(true);
+                      }}
+                      aria-label="Open Referrals Phone Main Menu"
+                      title="Open Features Phone Menu"
+                      style={{
+                        width: '42px',
+                        height: '42px',
+                        borderRadius: '12px',
+                        backgroundColor: '#ffffff',
+                        color: '#6d28d9',
+                        border: '1px solid #ddd6fe',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        boxShadow: '0 2px 8px rgba(109, 40, 217, 0.12)',
+                        cursor: 'pointer',
+                        flexShrink: 0,
+                        transition: 'all 0.15s ease'
+                      }}
+                    >
+                      <Menu style={{ width: '22px', height: '22px' }} />
+                    </button>
+
+                    <form onSubmit={handleReferralsSearchSubmit} style={{ display: 'flex', alignItems: 'center', backgroundColor: 'rgba(255, 255, 255, 0.98)', borderRadius: '9999px', padding: '8px 12px 8px 16px', boxShadow: '0 4px 15px rgba(0, 0, 0, 0.08)', border: '1px solid #cbd5e1', boxSizing: 'border-box', flex: 1, minWidth: 0 }}>
+                      <input
+                        type="text"
+                        value={referralsQuery}
+                        onChange={(e) => setReferralsQuery(e.target.value)}
+                        placeholder="Search referrals who joined via your link..."
+                        style={{ flex: 1, border: 'none', background: 'transparent', outline: 'none', fontSize: '14px', color: '#000000', minWidth: 0 }}
+                      />
+                      <button
+                        type="submit"
+                        disabled={isSearchingReferrals}
+                        onClick={() => playClickSound()}
+                        style={{ background: 'none', border: 'none', cursor: 'pointer', padding: '6px', color: '#000000', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}
+                        title="Search Referrals"
+                      >
+                        {isSearchingReferrals ? <Loader2 style={{ width: '18px', height: '18px', animation: 'spin 1s linear infinite' }} /> : <Search style={{ width: '18px', height: '18px' }} />}
+                      </button>
+                    </form>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        playClickSound();
+                        setActiveFeatureInfo('referrals');
+                      }}
+                      style={{ width: '40px', height: '40px', borderRadius: '12px', backgroundColor: '#ede9fe', color: '#6d28d9', border: '1px solid #ddd6fe', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', padding: 0, flexShrink: 0 }}
+                      title="About Referrals"
+                      aria-label="About Referrals feature"
+                    >
+                      <Info style={{ width: '18px', height: '18px' }} />
+                    </button>
+                  </div>
+
+                  {/* DIRECTLY UNDER SEARCH BAR: SHOW ONLY REFERRALS HEADER & STATUS FILTERS */}
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                      <Users style={{ width: '15px', height: '15px', color: '#2563eb' }} />
+                      <h3 style={{ fontSize: '13px', fontWeight: 800, color: '#0f172a', margin: 0 }}>
+                        Referrals ({filteredJoinedReferrals.length})
+                      </h3>
+                    </div>
+
+                    <div style={{ display: 'flex', backgroundColor: '#e2e8f0', borderRadius: '10px', padding: '3px', gap: '3px', flexWrap: 'wrap' }}>
+                      {(['all', 'pending', 'approved', 'rejected', 'frozen'] as const).map((statusKey) => (
+                        <button
+                          key={statusKey}
+                          type="button"
+                          onClick={() => {
+                            playClickSound();
+                            setReferralStatusFilter(statusKey);
+                          }}
+                          style={{
+                            border: 'none',
+                            borderRadius: '8px',
+                            padding: '4px 9px',
+                            fontSize: '11px',
+                            fontWeight: referralStatusFilter === statusKey ? 700 : 600,
+                            backgroundColor: referralStatusFilter === statusKey ? '#ffffff' : 'transparent',
+                            color: referralStatusFilter === statusKey ? '#0f172a' : '#475569',
+                            cursor: 'pointer',
+                            textTransform: 'capitalize',
+                            boxShadow: referralStatusFilter === statusKey ? '0 1px 3px rgba(0,0,0,0.1)' : 'none',
+                            transition: 'all 0.15s ease'
+                          }}
+                        >
+                          {statusKey}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* SCROLLABLE VIEW: SHOW ONLY REFERRALS UNDER SEARCH BAR */}
+              <div style={{ position: 'relative', zIndex: 2, flex: 1, overflowY: 'auto', padding: '16px', boxSizing: 'border-box' }}>
+                <div style={{ maxWidth: '600px', margin: '0 auto', display: 'flex', flexDirection: 'column', gap: '14px', width: '100%', boxSizing: 'border-box', paddingBottom: '32px' }}>
+                  {!currentUid ? (
+                    <div style={{ textAlign: 'center', padding: '40px', backgroundColor: 'rgba(255,255,255,0.92)', backdropFilter: 'blur(12px)', borderRadius: '16px', color: '#64748b' }}>
+                      <Lock style={{ width: '36px', height: '36px', color: '#94a3b8', margin: '0 auto 10px auto' }} />
+                      <p style={{ fontWeight: 700, margin: '0 0 4px 0', color: '#0f172a' }}>Sign In Required</p>
+                      <p style={{ fontSize: '12px', margin: '0 0 14px 0' }}>Sign in to review referrals who joined through your link and manage verification decisions.</p>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          playClickSound();
+                          setActiveTab('profile');
+                        }}
+                        style={{ backgroundColor: '#2563eb', color: '#ffffff', border: 'none', borderRadius: '10px', padding: '8px 16px', fontSize: '13px', fontWeight: 700, cursor: 'pointer' }}
+                      >
+                        Go to Profile
+                      </button>
+                    </div>
+                  ) : filteredJoinedReferrals.length === 0 ? (
+                    <div style={{ textAlign: 'center', padding: '40px 20px', backgroundColor: 'rgba(255,255,255,0.92)', backdropFilter: 'blur(12px)', borderRadius: '16px', color: '#64748b' }}>
+                      <Users style={{ width: '40px', height: '40px', color: '#7c3aed', margin: '0 auto 10px auto' }} />
+                      <p style={{ fontWeight: 700, margin: '0 0 6px 0', color: '#0f172a' }}>
+                        {joinedReferrals.length === 0 ? 'No referrals have joined your link yet' : 'No referrals match your filter'}
+                      </p>
+                      <p style={{ fontSize: '12px', margin: '0 0 16px 0', lineHeight: 1.5 }}>
+                        Open the 3-bar menu at the top to access your invite link and share it on WhatsApp, Facebook, or X. When members join through your link, they will appear right here for your document review.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          playClickSound();
+                          setReferralsPhoneSubView('invite');
+                          setReferralsMenuOpen(true);
+                        }}
+                        style={{ backgroundColor: '#7c3aed', color: '#ffffff', border: 'none', borderRadius: '10px', padding: '8px 16px', fontSize: '12px', fontWeight: 700, cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '6px' }}
+                      >
+                        <Share2 style={{ width: '14px', height: '14px' }} /> Open Invite Link in Menu
+                      </button>
+                    </div>
+                  ) : (
+                    /* RENDER ONLY REFERRAL CARDS */
+                    filteredJoinedReferrals.map((referral) => {
+                      const statusBadge =
+                        referral.status === 'approved'
+                          ? { bg: '#d1fae5', color: '#047857', label: 'Approved' }
+                          : referral.status === 'rejected'
+                            ? { bg: '#fee2e2', color: '#dc2626', label: 'Rejected' }
+                            : referral.status === 'frozen'
+                              ? { bg: '#e0f2fe', color: '#0284c7', label: 'Frozen' }
+                              : { bg: '#fef3c7', color: '#b45309', label: 'Pending Review' };
+                      return (
+                        <div key={referral.id} style={{ backgroundColor: 'rgba(255, 255, 255, 0.96)', backdropFilter: 'blur(12px)', borderRadius: '16px', padding: '16px 20px', border: referral.status === 'frozen' ? '1.5px solid #7dd3fc' : '1px solid rgba(255, 255, 255, 0.9)', boxShadow: '0 8px 20px rgba(0,0,0,0.06)', display: 'flex', flexDirection: 'column', gap: '12px', boxSizing: 'border-box', width: '100%' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px' }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '12px', minWidth: 0, flex: 1 }}>
+                              <img
+                                src={referral.selfieUrl}
+                                alt={referral.referredName || 'Referral Selfie'}
+                                onClick={() => {
+                                  playClickSound();
+                                  setSelectedReferralReview(referral);
+                                  setRejectReasonMode(false);
+                                  setFreezeReasonMode(false);
+                                  setReferralRejectReason(referral.rejectionReason || '');
+                                  setReferralFreezeReason(referral.frozenReason || '');
+                                  setFocusedAttachment(null);
+                                }}
+                                style={{ width: '48px', height: '48px', borderRadius: '50%', objectFit: 'cover', border: `2.5px solid ${statusBadge.color}`, cursor: 'pointer', flexShrink: 0, opacity: referral.status === 'frozen' ? 0.72 : 1 }}
+                              />
+                              <div style={{ minWidth: 0, flex: 1 }}>
+                                <h4 style={{ fontSize: '15px', fontWeight: 700, color: '#0f172a', margin: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                  {referral.referredName || referral.referredEmail}
+                                </h4>
+                                <div style={{ fontSize: '12px', color: '#64748b', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                  {referral.referredEmail}
+                                </div>
+                              </div>
+                            </div>
+                            <span style={{ backgroundColor: statusBadge.bg, color: statusBadge.color, fontSize: '11px', fontWeight: 700, padding: '4px 10px', borderRadius: '9999px', flexShrink: 0, display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                              {referral.status === 'frozen' && <Snowflake style={{ width: '12px', height: '12px' }} />}
+                              {statusBadge.label}
+                            </span>
+                          </div>
+
+                          {/* Invites Count, Monthly Profit & Subscription Countdown Timer */}
+                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', fontSize: '11px', backgroundColor: '#f0fdf4', padding: '8px 12px', borderRadius: '10px', border: '1px solid #bbf7d0', color: '#166534', flexWrap: 'wrap' }}>
+                            <span><strong>Total Invites:</strong> {joinedReferrals.length} • <strong>Profit:</strong> {formatCurrencyBalance(perReferralProfit, activeCurrency)}/mo</span>
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontWeight: 700, color: '#047857' }}>
+                              <Clock style={{ width: '13px', height: '13px' }} /> {getSubscriptionCountdown(referral.createdAt)}
+                            </span>
+                          </div>
+
+                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '12px', color: '#475569', flexWrap: 'wrap', gap: '8px', backgroundColor: '#f8fafc', padding: '10px 12px', borderRadius: '10px', border: '1px solid #e2e8f0' }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                              <MapPin style={{ width: '14px', height: '14px', color: '#7c3aed', flexShrink: 0 }} />
+                              <span>{referral.referredLocation || 'Location pending profile save'}</span>
+                            </div>
+                            {referral.referredContact && (
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '4px', fontWeight: 600, color: '#059669' }}>
+                                <Phone style={{ width: '14px', height: '14px', flexShrink: 0 }} />
+                                <span>{referral.referredContact}</span>
+                              </div>
+                            )}
+                          </div>
+
+                          {/* Attached Face Selfie & ID Documents Thumbnail Preview + Download Buttons */}
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                            <div
+                              onClick={() => {
+                                playClickSound();
+                                setSelectedReferralReview(referral);
+                                setRejectReasonMode(false);
+                                setFreezeReasonMode(false);
+                                setReferralRejectReason(referral.rejectionReason || '');
+                                setReferralFreezeReason(referral.frozenReason || '');
+                                setFocusedAttachment(null);
+                              }}
+                              style={{ display: 'flex', alignItems: 'center', gap: '6px', backgroundColor: '#ede9fe', color: '#6d28d9', padding: '6px 10px', borderRadius: '10px', fontSize: '11px', fontWeight: 700, cursor: 'pointer' }}
+                            >
+                              <Camera style={{ width: '13px', height: '13px' }} /> Selfie
+                            </div>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                playClickSound();
+                                handleDownloadFile(referral.selfieUrl, `referral_selfie_${referral.referredName || 'user'}.jpg`);
+                              }}
+                              style={{ backgroundColor: '#059669', color: '#ffffff', border: 'none', borderRadius: '8px', padding: '6px 10px', fontSize: '11px', fontWeight: 600, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '4px' }}
+                              title="Download Face Selfie"
+                            >
+                              <Download style={{ width: '12px', height: '12px' }} /> Download Selfie
+                            </button>
+
+                            {referral.idDocuments.map((docItem, idx) => (
+                              <React.Fragment key={idx}>
+                                <div
+                                  onClick={() => {
+                                    playClickSound();
+                                    setSelectedReferralReview(referral);
+                                    setRejectReasonMode(false);
+                                    setFreezeReasonMode(false);
+                                    setReferralRejectReason(referral.rejectionReason || '');
+                                    setReferralFreezeReason(referral.frozenReason || '');
+                                    setFocusedAttachment(null);
+                                  }}
+                                  style={{ display: 'flex', alignItems: 'center', gap: '6px', backgroundColor: '#eff6ff', color: '#1d4ed8', padding: '6px 10px', borderRadius: '10px', fontSize: '11px', fontWeight: 700, cursor: 'pointer' }}
+                                >
+                                  <FileText style={{ width: '13px', height: '13px' }} /> {docItem.name || `ID ${idx + 1}`}
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    playClickSound();
+                                    handleDownloadFile(docItem.dataUrl, docItem.name || `id_document_${idx + 1}.jpg`);
+                                  }}
+                                  style={{ backgroundColor: '#2563eb', color: '#ffffff', border: 'none', borderRadius: '8px', padding: '6px 10px', fontSize: '11px', fontWeight: 600, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '4px' }}
+                                  title={`Download ${docItem.name}`}
+                                >
+                                  <Download style={{ width: '12px', height: '12px' }} /> Download ID {idx + 1}
+                                </button>
+                              </React.Fragment>
+                            ))}
+                          </div>
+
+                          {referral.status === 'rejected' && referral.rejectionReason && (
+                            <div style={{ backgroundColor: '#fef2f2', border: '1px solid #fecaca', borderRadius: '10px', padding: '10px 12px', fontSize: '12px', color: '#991b1b' }}>
+                              <strong>Rejection Reason:</strong> {referral.rejectionReason}
+                            </div>
+                          )}
+
+                          {referral.status === 'frozen' && (
+                            <div style={{ backgroundColor: '#f0f9ff', border: '1px solid #bae6fd', borderRadius: '10px', padding: '10px 12px', fontSize: '12px', color: '#0369a1', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                              <Snowflake style={{ width: '15px', height: '15px', flexShrink: 0 }} />
+                              <div>
+                                <strong>Account Frozen</strong>{referral.frozenReason ? `: ${referral.frozenReason}` : ''}
+                              </div>
+                            </div>
+                          )}
+
+                          <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                playClickSound();
+                                setSelectedReferralReview(referral);
+                                setRejectReasonMode(false);
+                                setFreezeReasonMode(false);
+                                setReferralRejectReason(referral.rejectionReason || '');
+                                setReferralFreezeReason(referral.frozenReason || '');
+                                setFocusedAttachment(null);
+                              }}
+                              style={{ flex: 2, backgroundColor: '#0f172a', color: '#ffffff', border: 'none', borderRadius: '10px', padding: '10px', fontSize: '13px', fontWeight: 700, cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px', minWidth: '180px' }}
+                            >
+                              <Maximize2 style={{ width: '15px', height: '15px' }} />
+                              {referral.status === 'pending' ? 'View Selfie & ID Full Screen to Decide' : 'View Full Screen & Attachments'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isSubmittingReferralDecision}
+                              onClick={() => {
+                                playClickSound();
+                                handleToggleFreezeReferral(referral);
+                              }}
+                              style={{
+                                flex: 1,
+                                backgroundColor: referral.status === 'frozen' ? '#ecfeff' : '#e0f2fe',
+                                color: '#0369a1',
+                                border: '1px solid #7dd3fc',
+                                borderRadius: '10px',
+                                padding: '10px 12px',
+                                fontSize: '12px',
+                                fontWeight: 700,
+                                cursor: 'pointer',
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                                gap: '5px',
+                                minWidth: '115px'
+                              }}
+                            >
+                              <Snowflake style={{ width: '14px', height: '14px' }} />
+                              {referral.status === 'frozen' ? 'Unfreeze' : 'Freeze'}
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+            </div>
+          );
+        })()}
+
+
+        {/* Market Tab - Items for Sale with up to 4 Device Images & View on Map */}
+        {activeTab === 'market' && (
+          <div style={{ width: '100%', height: '100%', position: 'relative', display: 'flex', flexDirection: 'column', backgroundColor: '#f1f5f9', boxSizing: 'border-box', overflow: 'hidden' }}>
+            {/* Background Wallpaper & Blurred Icons */}
+            <div style={{ position: 'fixed', inset: 0, background: 'linear-gradient(135deg, #e2e8f0 0%, #cbd5e1 50%, #94a3b8 100%)', zIndex: 0, pointerEvents: 'none' }} />
+            <div style={{ position: 'absolute', top: '12%', left: '12%', filter: 'blur(8px)', opacity: 0.25, transform: 'rotate(-15deg)', zIndex: 1, pointerEvents: 'none' }}>
+              <Store style={{ width: '96px', height: '96px', color: '#0f172a' }} />
+            </div>
+            <div style={{ position: 'absolute', top: '52%', left: '74%', filter: 'blur(10px)', opacity: 0.25, transform: 'rotate(20deg)', zIndex: 1, pointerEvents: 'none' }}>
+              <Tag style={{ width: '104px', height: '104px', color: '#0f172a' }} />
+            </div>
+            <div style={{ position: 'absolute', bottom: '12%', left: '18%', filter: 'blur(9px)', opacity: 0.25, transform: 'rotate(-25deg)', zIndex: 1, pointerEvents: 'none' }}>
+              <Wrench style={{ width: '96px', height: '96px', color: '#0f172a' }} />
+            </div>
+
+            {/* FIXED TOP HEADER WITH IDENTICAL SEARCH BAR AS SEEKERS */}
+            <div style={{ position: 'relative', zIndex: 10, width: '100%', padding: '16px 16px 12px 16px', backgroundColor: 'rgba(241, 245, 249, 0.85)', backdropFilter: 'blur(12px)', borderBottom: '1px solid rgba(226, 232, 240, 0.8)', boxSizing: 'border-box', flexShrink: 0 }}>
+              <div style={{ maxWidth: '600px', margin: '0 auto', width: '100%', display: 'flex', flexDirection: 'column', gap: '12px', boxSizing: 'border-box' }}>
+                <form onSubmit={handleMarketSearchSubmit} style={{ display: 'flex', alignItems: 'center', backgroundColor: 'rgba(255, 255, 255, 0.98)', borderRadius: '9999px', padding: '8px 12px 8px 16px', boxShadow: '0 4px 15px rgba(0, 0, 0, 0.08)', border: '1px solid #cbd5e1', boxSizing: 'border-box', width: '100%' }}>
+                  <input
+                    type="text"
+                    value={marketQuery}
+                    onChange={(e) => setMarketQuery(e.target.value)}
+                    placeholder="Search tools, materials, items for sale, or location..."
+                    style={{ flex: 1, border: 'none', background: 'transparent', outline: 'none', fontSize: '14px', color: '#000000', minWidth: 0 }}
+                  />
+                  <button
+                    type="submit"
+                    disabled={isSearchingMarket}
+                    onClick={() => playClickSound()}
+                    style={{ background: 'none', border: 'none', cursor: 'pointer', padding: '6px', color: '#000000', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}
+                    title="Search Market"
+                  >
+                    {isSearchingMarket ? <Loader2 style={{ width: '18px', height: '18px', animation: 'spin 1s linear infinite' }} /> : <Search style={{ width: '18px', height: '18px' }} />}
+                  </button>
+                </form>
+
+                {/* Section Header & Sell Item Button */}
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                    <h3 style={{ fontSize: '14px', fontWeight: 700, color: '#0f172a', margin: 0 }}>Items for Sale ({filteredMarketItems.length})</h3>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        playClickSound();
+                        setActiveFeatureInfo('market');
+                      }}
+                      style={{ width: '22px', height: '22px', borderRadius: '50%', backgroundColor: '#ecfdf5', color: '#059669', border: '1px solid #a7f3d0', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', padding: 0 }}
+                      title="About Market"
+                      aria-label="About Market feature"
+                    >
+                      <Info style={{ width: '13px', height: '13px' }} />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        playClickSound();
+                        setSettingsModalOpen(true);
+                      }}
+                      title="Change Country / Currency in Settings"
+                      style={{ backgroundColor: '#ffffff', color: '#047857', border: '1px solid #a7f3d0', borderRadius: '9999px', padding: '3px 9px', fontSize: '11px', fontWeight: 700, cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
+                    >
+                      <Coins style={{ width: '12px', height: '12px' }} />
+                      {activeCurrency.code} ({activeCurrency.symbol})
+                    </button>
+                    {(incomingMarketRequests.length > 0 || sentMarketRequests.length > 0) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          playClickSound();
+                          setMarketRequestsDrawerOpen(true);
+                        }}
+                        style={{
+                          backgroundColor: incomingMarketRequests.some(r => r.status === 'pending') ? '#fef3c7' : '#ffffff',
+                          color: incomingMarketRequests.some(r => r.status === 'pending') ? '#b45309' : '#0f172a',
+                          border: incomingMarketRequests.some(r => r.status === 'pending') ? '1px solid #fcd34d' : '1px solid #cbd5e1',
+                          borderRadius: '9999px',
+                          padding: '3px 9px',
+                          fontSize: '11px',
+                          fontWeight: 700,
+                          cursor: 'pointer',
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '4px'
+                        }}
+                      >
+                        <Bell style={{ width: '12px', height: '12px' }} />
+                        Requests ({incomingMarketRequests.filter(r => r.status === 'pending').length > 0
+                          ? `${incomingMarketRequests.filter(r => r.status === 'pending').length} New`
+                          : incomingMarketRequests.length + sentMarketRequests.length})
+                      </button>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      playClickSound();
+                      handleOpenCreateMarketListing();
+                    }}
+                    style={{ backgroundColor: '#059669', color: '#ffffff', border: 'none', borderRadius: '8px', padding: '6px 12px', fontSize: '12px', fontWeight: 600, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '4px', boxShadow: '0 4px 12px rgba(5, 150, 105, 0.3)', flexShrink: 0 }}
+                  >
+                    <PlusCircle style={{ width: '14px', height: '14px' }} /> Post Item for Sale
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* SCROLLABLE MARKET CARDS 2-COLUMN COMPACT GRID */}
+            <div style={{ position: 'relative', zIndex: 2, flex: 1, overflowY: 'auto', padding: '12px 14px', boxSizing: 'border-box' }}>
+              <div style={{ maxWidth: '640px', margin: '0 auto', width: '100%', boxSizing: 'border-box', paddingBottom: '32px' }}>
+                {filteredMarketItems.length === 0 ? (
+                  <div style={{ textAlign: 'center', padding: '40px', backgroundColor: 'rgba(255,255,255,0.88)', backdropFilter: 'blur(12px)', borderRadius: '16px', color: '#64748b' }}>
+                    <ShoppingBag style={{ width: '36px', height: '36px', color: '#059669', margin: '0 auto 10px auto' }} />
+                    <p style={{ fontWeight: 700, margin: '0 0 4px 0', color: '#0f172a' }}>No items for sale found</p>
+                    <p style={{ fontSize: '12px', margin: 0 }}>List items for sale with up to 4 photos and pin their location to the map.</p>
+                  </div>
+                ) : (
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '10px', width: '100%', boxSizing: 'border-box' }}>
+                    {filteredMarketItems.map((item) => {
+                      const isOwner = Boolean(item.userId && item.userId === (currentUid || auth.currentUser?.uid));
+                      const itemImages = item.images || [];
+                      const displayPrice = item.priceOrReward
+                        ? formatPriceWithCurrencySymbol(item.priceOrReward, activeCurrency, item.currencyCode)
+                        : '';
+                      return (
+                        <div
+                          key={item.id}
+                          onClick={() => {
+                            playClickSound();
+                            setSelectedMarketListing(item);
+                          }}
+                          style={{
+                            backgroundColor: 'rgba(255, 255, 255, 0.96)',
+                            backdropFilter: 'blur(12px)',
+                            borderRadius: '14px',
+                            border: '1px solid rgba(226, 232, 240, 0.95)',
+                            boxShadow: '0 6px 16px rgba(15, 23, 42, 0.07)',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            overflow: 'hidden',
+                            cursor: 'pointer',
+                            boxSizing: 'border-box',
+                            minWidth: 0
+                          }}
+                        >
+                          {/* Compact Item Cover Photo */}
+                          <div style={{ position: 'relative', width: '100%', height: '112px', backgroundColor: '#ecfdf5', overflow: 'hidden', flexShrink: 0 }}>
+                            {itemImages.length > 0 ? (
+                              <img
+                                src={itemImages[0]}
+                                alt={item.title}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  playClickSound();
+                                  openFullScreenItemImages(itemImages, 0, item.title, displayPrice);
+                                }}
+                                style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block', cursor: 'zoom-in' }}
+                              />
+                            ) : (
+                              <div style={{ width: '100%', height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'linear-gradient(135deg, #d1fae5 0%, #ecfdf5 100%)', color: '#059669' }}>
+                                <ShoppingBag style={{ width: '30px', height: '30px' }} />
+                              </div>
+                            )}
+
+                            {itemImages.length > 1 && (
+                              <div style={{ position: 'absolute', top: '6px', left: '6px', backgroundColor: 'rgba(15, 23, 42, 0.72)', color: '#ffffff', fontSize: '10px', fontWeight: 700, padding: '2px 6px', borderRadius: '6px', display: 'inline-flex', alignItems: 'center', gap: '3px' }}>
+                                <ImageIcon style={{ width: '10px', height: '10px' }} /> {itemImages.length}
+                              </div>
+                            )}
+
+                            {itemImages.length > 0 && (
+                              <button
+                                type="button"
+                                title="View Photo Full Screen"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  playClickSound();
+                                  openFullScreenItemImages(itemImages, 0, item.title, displayPrice);
+                                }}
+                                style={{ position: 'absolute', bottom: '6px', right: '6px', width: '24px', height: '24px', borderRadius: '6px', backgroundColor: 'rgba(15, 23, 42, 0.72)', color: '#ffffff', border: 'none', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', padding: 0 }}
+                              >
+                                <Maximize2 style={{ width: '12px', height: '12px' }} />
+                              </button>
+                            )}
+
+                            {displayPrice && (
+                              <div style={{ position: 'absolute', bottom: '6px', left: '6px', maxWidth: 'calc(100% - 40px)', backgroundColor: '#059669', color: '#ffffff', fontSize: '11px', fontWeight: 800, padding: '2px 7px', borderRadius: '6px', boxShadow: '0 2px 6px rgba(0,0,0,0.2)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                {displayPrice}
+                              </div>
+                            )}
+
+                            {isOwner && (
+                              <div style={{ position: 'absolute', top: '6px', right: '6px', display: 'flex', gap: '4px' }}>
+                                <button
+                                  type="button"
+                                  title="Edit Listing"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    playClickSound();
+                                    handleOpenEditMarketListing(item);
+                                  }}
+                                  style={{ width: '24px', height: '24px', borderRadius: '6px', backgroundColor: 'rgba(255, 255, 255, 0.92)', color: '#2563eb', border: '1px solid #bfdbfe', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', padding: 0 }}
+                                >
+                                  <Edit3 style={{ width: '12px', height: '12px' }} />
+                                </button>
+                                <button
+                                  type="button"
+                                  title="Delete Listing"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    playClickSound();
+                                    setMarketListingToDelete(item);
+                                  }}
+                                  style={{ width: '24px', height: '24px', borderRadius: '6px', backgroundColor: 'rgba(255, 255, 255, 0.92)', color: '#dc2626', border: '1px solid #fecaca', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', padding: 0 }}
+                                >
+                                  <Trash2 style={{ width: '12px', height: '12px' }} />
+                                </button>
+                              </div>
+                            )}
+                          </div>
+
+                          {/* Compact Card Details */}
+                          <div style={{ padding: '9px 10px 10px 10px', display: 'flex', flexDirection: 'column', gap: '4px', flex: 1, justifyContent: 'space-between', minWidth: 0 }}>
+                            <div style={{ minWidth: 0 }}>
+                              <h4 style={{ fontSize: '13px', fontWeight: 700, color: '#0f172a', margin: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                {item.title}
+                              </h4>
+                              <div style={{ fontSize: '10px', fontWeight: 600, color: '#047857', marginTop: '2px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                {item.category}
+                              </div>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '3px', fontSize: '11px', color: '#64748b', marginTop: '4px', minWidth: 0 }}>
+                                <MapPin style={{ width: '11px', height: '11px', color: '#059669', flexShrink: 0 }} />
+                                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{item.location}</span>
+                              </div>
+                            </div>
+
+                            <div style={{ display: 'flex', gap: '5px', marginTop: '6px' }}>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  playClickSound();
+                                  setSelectedMarketListing(item);
+                                }}
+                                style={{ flex: 1, backgroundColor: '#0f172a', color: '#ffffff', border: 'none', borderRadius: '7px', padding: '5px 4px', fontSize: '11px', fontWeight: 700, cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '4px', minWidth: 0 }}
+                              >
+                                <Eye style={{ width: '12px', height: '12px', flexShrink: 0 }} /> View
+                              </button>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  playClickSound();
+                                  handleViewListingOnMap(item);
+                                }}
+                                style={{ flex: 1, backgroundColor: '#ecfdf5', color: '#047857', border: '1px solid #a7f3d0', borderRadius: '7px', padding: '5px 4px', fontSize: '11px', fontWeight: 700, cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '4px', minWidth: 0 }}
+                              >
+                                <MapPin style={{ width: '12px', height: '12px', flexShrink: 0 }} /> Map
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Profile Tab - Signup/Sign-in screen first, Face Selfie Verification, ID Upload, and Verified Profile View */}
+        {activeTab === 'profile' && (
+          <div style={{ width: '100%', height: '100%', position: 'relative', overflowY: 'auto', backgroundColor: '#f1f5f9', padding: '24px 16px 96px 16px', boxSizing: 'border-box' }}>
+            {/* Background Wallpaper & Blurred Tools */}
+            <div style={{ position: 'fixed', inset: 0, background: 'linear-gradient(135deg, #cbd5e1 0%, #94a3b8 50%, #64748b 100%)', zIndex: 0, pointerEvents: 'none' }} />
+            <div style={{ position: 'absolute', top: '15%', right: '20%', filter: 'blur(8px)', opacity: '0.35', transform: 'rotate(20deg)', zIndex: 1, pointerEvents: 'none' }}>
+              <MapPin style={{ width: '100px', height: '100px', color: '#ffffff' }} />
+            </div>
+            <div style={{ position: 'absolute', bottom: '20%', left: '15%', filter: 'blur(10px)', opacity: '0.3', transform: 'rotate(-20deg)', zIndex: 1, pointerEvents: 'none' }}>
+              <Settings style={{ width: '90px', height: '90px', color: '#ffffff' }} />
+            </div>
+
+            {/* Profile Card Container */}
+            <div style={{ position: 'relative', zIndex: 2, maxWidth: '520px', margin: '0 auto', backgroundColor: 'rgba(255, 255, 255, 0.95)', backdropFilter: 'blur(16px)', borderRadius: '24px', padding: '32px', boxShadow: '0 20px 40px rgba(0,0,0,0.12)', border: '1px solid rgba(255, 255, 255, 0.9)', boxSizing: 'border-box' }}>
+              
+              {/* Small Info & Settings Icons in Profile at Top Corner */}
+              <button
+                type="button"
+                onClick={() => {
+                  playClickSound();
+                  setActiveFeatureInfo('profile');
+                }}
+                style={{
+                  position: 'absolute',
+                  top: '16px',
+                  right: '56px',
+                  width: '32px',
+                  height: '32px',
+                  borderRadius: '50%',
+                  backgroundColor: '#eff6ff',
+                  border: '1px solid #bfdbfe',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  cursor: 'pointer',
+                  color: '#2563eb',
+                  boxShadow: '0 2px 6px rgba(0,0,0,0.06)',
+                  transition: 'background-color 0.2s',
+                  zIndex: 10
+                }}
+                title="About Profile"
+                aria-label="About Profile feature"
+              >
+                <Info style={{ width: '16px', height: '16px' }} />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  playClickSound();
+                  setSettingsModalOpen(true);
+                }}
+                style={{
+                  position: 'absolute',
+                  top: '16px',
+                  right: '16px',
+                  width: '32px',
+                  height: '32px',
+                  borderRadius: '50%',
+                  backgroundColor: '#f1f5f9',
+                  border: '1px solid #cbd5e1',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  cursor: 'pointer',
+                  color: '#475569',
+                  boxShadow: '0 2px 6px rgba(0,0,0,0.06)',
+                  transition: 'background-color 0.2s',
+                  zIndex: 10
+                }}
+                title="Settings"
+              >
+                <Settings style={{ width: '16px', height: '16px' }} />
+              </button>
+
+              {/* STEP 1: SIGN IN / SIGN UP */}
+              {authStep === 'signin' && (
+                <div style={{ textAlign: 'center' }}>
+                  <div style={{ width: '72px', height: '72px', borderRadius: '50%', backgroundColor: '#eff6ff', color: '#2563eb', display: 'flex', alignItems: 'center', justifyContent: 'center', margin: '0 auto 16px auto' }}>
+                    <Lock style={{ width: '32px', height: '32px' }} />
+                  </div>
+                  <h2 style={{ fontSize: '22px', fontWeight: 700, color: '#0f172a', margin: '0 0 8px 0' }}>
+                    {authMode === 'signin' ? 'Account Sign-In' : 'Create an Account'}
+                  </h2>
+                  <p style={{ fontSize: '13px', color: '#64748b', margin: '0 0 14px 0', lineHeight: 1.5 }}>
+                    {authMode === 'signin'
+                      ? 'Sign in to access your verified profile and work trade services.'
+                      : 'Register a new account. Verified members will be directed to Sign In.'}
+                  </p>
+
+                  {extractReferrerId(manualReferralInput || invitedByUid) && (
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', backgroundColor: '#ede9fe', color: '#5b21b6', borderRadius: '12px', padding: '8px 12px', marginBottom: '14px', fontSize: '12px', fontWeight: 700, textAlign: 'left' }}>
+                      <span style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                        <Link2 style={{ width: '14px', height: '14px', flexShrink: 0 }} /> Joining through Referral Link
+                      </span>
+                      <span style={{ fontSize: '10px', backgroundColor: '#ffffff', padding: '2px 7px', borderRadius: '9999px', color: '#6d28d9' }}>
+                        {extractReferrerId(manualReferralInput || invitedByUid).slice(0, 10)}...
+                      </span>
+                    </div>
+                  )}
+
+                  {/* Mode Selector: Sign In vs Register */}
+                  <div style={{ display: 'flex', backgroundColor: '#f1f5f9', borderRadius: '12px', padding: '4px', marginBottom: '18px' }}>
+                    <button
+                      type="button"
+                      onClick={() => { playClickSound(); setAuthMode('signin'); }}
+                      style={{
+                        flex: 1,
+                        padding: '8px 12px',
+                        borderRadius: '9px',
+                        border: 'none',
+                        backgroundColor: authMode === 'signin' ? '#ffffff' : 'transparent',
+                        color: authMode === 'signin' ? '#0f172a' : '#64748b',
+                        fontWeight: authMode === 'signin' ? 700 : 500,
+                        fontSize: '13px',
+                        cursor: 'pointer',
+                        boxShadow: authMode === 'signin' ? '0 2px 6px rgba(0,0,0,0.06)' : 'none',
+                        transition: 'all 0.2s'
+                      }}
+                    >
+                      Sign In
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => { playClickSound(); setAuthMode('register'); }}
+                      style={{
+                        flex: 1,
+                        padding: '8px 12px',
+                        borderRadius: '9px',
+                        border: 'none',
+                        backgroundColor: authMode === 'register' ? '#ffffff' : 'transparent',
+                        color: authMode === 'register' ? '#0f172a' : '#64748b',
+                        fontWeight: authMode === 'register' ? 700 : 500,
+                        fontSize: '13px',
+                        cursor: 'pointer',
+                        boxShadow: authMode === 'register' ? '0 2px 6px rgba(0,0,0,0.06)' : 'none',
+                        transition: 'all 0.2s'
+                      }}
+                    >
+                      Register
+                    </button>
+                  </div>
+
+                  {/* Google Sign In Button */}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      playClickSound();
+                      handleGoogleSignIn();
+                    }}
+                    style={{ width: '100%', padding: '12px 16px', backgroundColor: '#ffffff', color: '#1e293b', border: '1px solid #cbd5e1', borderRadius: '12px', fontSize: '14px', fontWeight: 600, cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '10px', boxShadow: '0 4px 12px rgba(0,0,0,0.05)', marginBottom: '16px', transition: 'background-color 0.2s' }}
+                  >
+                    <svg style={{ width: '18px', height: '18px' }} viewBox="0 0 24 24">
+                      <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" />
+                      <path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z" />
+                      <path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z" />
+                      <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z" />
+                    </svg>
+                    Continue with Google
+                  </button>
+
+                  <div style={{ display: 'flex', alignItems: 'center', margin: '16px 0', color: '#94a3b8', fontSize: '12px' }}>
+                    <div style={{ flex: 1, height: '1px', backgroundColor: '#e2e8f0' }} />
+                    <span style={{ padding: '0 10px' }}>or use email</span>
+                    <div style={{ flex: 1, height: '1px', backgroundColor: '#e2e8f0' }} />
+                  </div>
+
+                  <form onSubmit={handleEmailAuthSubmit} style={{ display: 'flex', flexDirection: 'column', gap: '12px', textAlign: 'left' }}>
+                    {authMode === 'register' && (
+                      <div>
+                        <label style={{ display: 'block', fontSize: '11px', fontWeight: 600, color: '#475569', marginBottom: '4px' }}>Referral Invite Link or Code (Optional)</label>
+                        <input
+                          type="text"
+                          value={manualReferralInput}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setManualReferralInput(val);
+                            const parsed = extractReferrerId(val);
+                            if (parsed) {
+                              setInvitedByUid(parsed);
+                              localStorage.setItem('osm_pending_referrer_uid', parsed);
+                            } else if (!val.trim()) {
+                              setInvitedByUid('');
+                              localStorage.removeItem('osm_pending_referrer_uid');
+                            }
+                          }}
+                          placeholder="Paste referral link (?ref=...) or code"
+                          style={{ width: '100%', padding: '10px 12px', borderRadius: '10px', border: '1px solid #cbd5e1', fontSize: '12px', backgroundColor: '#f8fafc', color: '#0f172a', outline: 'none', boxSizing: 'border-box' }}
+                        />
+                      </div>
+                    )}
+                    <div>
+                      <label style={{ display: 'block', fontSize: '11px', fontWeight: 600, color: '#475569', marginBottom: '4px' }}>Email Address</label>
+                      <input
+                        type="email"
+                        required
+                        value={emailInput}
+                        onChange={(e) => setEmailInput(e.target.value)}
+                        placeholder="you@example.com"
+                        style={{ width: '100%', padding: '10px 12px', borderRadius: '10px', border: '1px solid #cbd5e1', fontSize: '13px', backgroundColor: '#f8fafc', color: '#0f172a', outline: 'none', boxSizing: 'border-box' }}
+                      />
+                    </div>
+                    <div>
+                      <label style={{ display: 'block', fontSize: '11px', fontWeight: 600, color: '#475569', marginBottom: '4px' }}>Password</label>
+                      <input
+                        type="password"
+                        required
+                        value={passwordInput}
+                        onChange={(e) => setPasswordInput(e.target.value)}
+                        placeholder="••••••••"
+                        style={{ width: '100%', padding: '10px 12px', borderRadius: '10px', border: '1px solid #cbd5e1', fontSize: '13px', backgroundColor: '#f8fafc', color: '#0f172a', outline: 'none', boxSizing: 'border-box' }}
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      style={{ width: '100%', padding: '12px', backgroundColor: '#2563eb', color: '#ffffff', border: 'none', borderRadius: '12px', fontSize: '14px', fontWeight: 700, cursor: 'pointer', marginTop: '6px', boxShadow: '0 4px 14px rgba(37, 99, 235, 0.4)' }}
+                    >
+                      {authMode === 'signin' ? 'Sign In' : 'Register Account'}
+                    </button>
+                    <p style={{ textAlign: 'center', fontSize: '12px', color: '#64748b', margin: '8px 0 0 0' }}>
+                      {authMode === 'signin' ? (
+                        <>Need an account? <button type="button" onClick={() => { playClickSound(); setAuthMode('register'); }} style={{ background: 'none', border: 'none', color: '#2563eb', fontWeight: 700, cursor: 'pointer', padding: 0 }}>Register</button></>
+                      ) : (
+                        <>Already registered? <button type="button" onClick={() => { playClickSound(); setAuthMode('signin'); }} style={{ background: 'none', border: 'none', color: '#2563eb', fontWeight: 700, cursor: 'pointer', padding: 0 }}>Sign In</button></>
+                      )}
+                    </p>
+                  </form>
+                </div>
+              )}
+
+              {/* STEP 2: VERIFY FACE SELFIE */}
+              {authStep === 'verify_selfie' && (
+                <div style={{ textAlign: 'center' }}>
+                  <div style={{ width: '64px', height: '64px', borderRadius: '50%', backgroundColor: '#eff6ff', color: '#2563eb', display: 'flex', alignItems: 'center', justifyContent: 'center', margin: '0 auto 12px auto' }}>
+                    <Camera style={{ width: '28px', height: '28px' }} />
+                  </div>
+                  <h3 style={{ fontSize: '18px', fontWeight: 700, color: '#0f172a', margin: '0 0 4px 0' }}>Identity Verification</h3>
+                  <p style={{ fontSize: '12px', color: '#64748b', margin: '0 0 20px 0' }}>
+                    Please capture a live face selfie to attach to your verified profile.
+                  </p>
+
+                  <div style={{ position: 'relative', width: '100%', maxWidth: '280px', height: '210px', margin: '0 auto 16px auto', borderRadius: '16px', overflow: 'hidden', backgroundColor: '#000000', display: 'flex', alignItems: 'center', justifyContent: 'center', boxShadow: '0 8px 20px rgba(0,0,0,0.2)' }}>
+                    {tempSelfie ? (
+                      <img src={tempSelfie} alt="Selfie preview" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                    ) : cameraError ? (
+                      <div style={{ padding: '16px', color: '#cbd5e1', fontSize: '12px', textAlign: 'center' }}>
+                        <Camera style={{ width: '28px', height: '28px', margin: '0 auto 8px auto', color: '#94a3b8' }} />
+                        <div>Camera unavailable. Use the upload button below to attach your face selfie.</div>
+                      </div>
+                    ) : (
+                      <video ref={videoRef} autoPlay playsInline muted style={{ width: '100%', height: '100%', objectFit: 'cover', transform: 'scaleX(-1)' }} />
+                    )}
+                    <canvas ref={canvasRef} style={{ display: 'none' }} />
+                  </div>
+
+                  <div style={{ display: 'flex', gap: '10px', flexDirection: 'column' }}>
+                    {!tempSelfie ? (
+                      <>
+                        {!cameraError && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              playClickSound();
+                              captureSelfie();
+                            }}
+                            style={{ width: '100%', padding: '12px', backgroundColor: '#2563eb', color: '#ffffff', border: 'none', borderRadius: '12px', fontSize: '14px', fontWeight: 700, cursor: 'pointer', boxShadow: '0 4px 12px rgba(37, 99, 235, 0.3)' }}
+                          >
+                            Capture Selfie
+                          </button>
+                        )}
+                        <input
+                          type="file"
+                          id="selfie-fallback-upload"
+                          accept="image/*"
+                          capture="user"
+                          onChange={handleSelfieFallbackFile}
+                          style={{ display: 'none' }}
+                        />
+                        <label
+                          htmlFor="selfie-fallback-upload"
+                          style={{ width: '100%', padding: '10px', backgroundColor: '#f1f5f9', color: '#334155', border: '1px solid #cbd5e1', borderRadius: '12px', fontSize: '13px', fontWeight: 600, cursor: 'pointer', boxSizing: 'border-box', textAlign: 'center' }}
+                        >
+                          {cameraError ? 'Take / Upload Face Selfie' : 'Or Upload Selfie Photo'}
+                        </label>
+                      </>
+                    ) : (
+                      <div style={{ display: 'flex', gap: '10px' }}>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            playClickSound();
+                            setTempSelfie(null);
+                            startCamera();
+                          }}
+                          style={{ flex: 1, padding: '12px', backgroundColor: '#f1f5f9', color: '#475569', border: '1px solid #cbd5e1', borderRadius: '12px', fontSize: '13px', fontWeight: 600, cursor: 'pointer' }}
+                        >
+                          Retake
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            playClickSound();
+                            handleSelfieSubmit();
+                          }}
+                          style={{ flex: 1, padding: '12px', backgroundColor: '#059669', color: '#ffffff', border: 'none', borderRadius: '12px', fontSize: '14px', fontWeight: 700, cursor: 'pointer', boxShadow: '0 4px 12px rgba(5, 150, 105, 0.3)' }}
+                        >
+                          Confirm &amp; Next
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* STEP 3: UPLOAD ID DOCUMENT */}
+              {authStep === 'verify_id' && (
+                <div style={{ textAlign: 'center' }}>
+                  <div style={{ width: '64px', height: '64px', borderRadius: '50%', backgroundColor: '#eff6ff', color: '#2563eb', display: 'flex', alignItems: 'center', justifyContent: 'center', margin: '0 auto 12px auto' }}>
+                    <Upload style={{ width: '28px', height: '28px' }} />
+                  </div>
+                  <h3 style={{ fontSize: '18px', fontWeight: 700, color: '#0f172a', margin: '0 0 4px 0' }}>Attach ID Documents</h3>
+                  <p style={{ fontSize: '12px', color: '#64748b', margin: '0 0 16px 0' }}>
+                    Upload clear images or PDF of your government-issued ID (up to 3 files, e.g. Front &amp; Back).
+                  </p>
+
+                  <div style={{ border: '2px dashed #cbd5e1', borderRadius: '16px', padding: '20px', backgroundColor: '#f8fafc', marginBottom: '14px', textAlign: 'center' }}>
+                    <input
+                      type="file"
+                      id="id-upload"
+                      multiple
+                      onChange={handleIdUpload}
+                      accept="image/*,.pdf"
+                      style={{ display: 'none' }}
+                    />
+                    <label htmlFor="id-upload" style={{ cursor: 'pointer', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '8px' }}>
+                      <Upload style={{ width: '26px', height: '26px', color: '#2563eb' }} />
+                      <span style={{ fontSize: '13px', fontWeight: 600, color: '#1e293b' }}>
+                        {uploadedIdDocs.length > 0 ? 'Add another ID document (up to 3)' : 'Click to select ID document(s)'}
+                      </span>
+                      <span style={{ fontSize: '11px', color: '#64748b' }}>Supports PNG, JPG, PDF</span>
+                    </label>
+                  </div>
+
+                  {uploadedIdDocs.length > 0 && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', marginBottom: '16px', textAlign: 'left' }}>
+                      {uploadedIdDocs.map((docItem, idx) => (
+                        <div key={idx} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', backgroundColor: '#f8fafc', border: '1px solid #cbd5e1', borderRadius: '10px', padding: '8px 10px' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0, flex: 1 }}>
+                            {docItem.fileType.startsWith('image/') ? (
+                              <img src={docItem.dataUrl} alt={docItem.name} style={{ width: '36px', height: '36px', borderRadius: '6px', objectFit: 'cover', border: '1px solid #cbd5e1', flexShrink: 0 }} />
+                            ) : (
+                              <FileText style={{ width: '24px', height: '24px', color: '#2563eb', flexShrink: 0 }} />
+                            )}
+                            <span style={{ fontSize: '12px', fontWeight: 600, color: '#0f172a', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{docItem.name}</span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              playClickSound();
+                              handleRemoveIdDoc(idx);
+                            }}
+                            style={{ background: 'none', border: 'none', color: '#dc2626', cursor: 'pointer', padding: '4px', flexShrink: 0 }}
+                            title="Remove document"
+                          >
+                            <X style={{ width: '16px', height: '16px' }} />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      playClickSound();
+                      handleFinalVerificationSubmit();
+                    }}
+                    disabled={uploadedIdDocs.length === 0}
+                    style={{ width: '100%', padding: '12px', backgroundColor: uploadedIdDocs.length > 0 ? '#2563eb' : '#94a3b8', color: '#ffffff', border: 'none', borderRadius: '12px', fontSize: '14px', fontWeight: 700, cursor: uploadedIdDocs.length > 0 ? 'pointer' : 'not-allowed', boxShadow: '0 4px 14px rgba(37, 99, 235, 0.4)' }}
+                  >
+                    Submit Verification
+                  </button>
+                </div>
+              )}
+
+              {/* STEP 4: VERIFIED PROFILE VIEW / EDIT */}
+              {authStep === 'verified_profile' && (
+                <>
+                  {/* Profile Picture Logo at Top Center */}
+                  <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', marginBottom: '20px' }}>
+                    {userProfile.selfieUrl ? (
+                      <img src={userProfile.selfieUrl} alt="Face Selfie Logo" style={{ width: '84px', height: '84px', borderRadius: '50%', objectFit: 'cover', border: '3px solid #2563eb', boxShadow: '0 8px 25px rgba(37, 99, 235, 0.4)', marginBottom: '12px' }} />
+                    ) : (
+                      <div style={{ width: '84px', height: '84px', borderRadius: '50%', backgroundColor: '#2563eb', color: '#ffffff', fontSize: '28px', fontWeight: 700, display: 'flex', alignItems: 'center', justifyContent: 'center', boxShadow: '0 8px 25px rgba(37, 99, 235, 0.4)', border: '3px solid #ffffff', marginBottom: '12px' }}>
+                        {initials}
+                      </div>
+                    )}
+                    <h2 style={{ fontSize: '20px', fontWeight: 700, color: '#0f172a', margin: 0 }}>
+                      {userProfile.name} {userProfile.surname}
+                    </h2>
+                    <p style={{ fontSize: '13px', color: '#64748b', margin: '4px 0 0 0' }}>{userProfile.email}</p>
+                    {userProfile.isLocked && (
+                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', backgroundColor: 'rgba(5, 150, 105, 0.1)', color: '#059669', fontSize: '11px', fontWeight: 700, padding: '3px 10px', borderRadius: '9999px', marginTop: '8px' }}>
+                        <ShieldCheck style={{ width: '12px', height: '12px' }} /> Profile Verified &amp; Locked
+                      </div>
+                    )}
+                    {myReferralRecord && (
+                      <div style={{
+                        marginTop: '10px',
+                        width: '100%',
+                        padding: '8px 12px',
+                        borderRadius: '10px',
+                        fontSize: '12px',
+                        fontWeight: 600,
+                        textAlign: 'center',
+                        backgroundColor: myReferralRecord.status === 'approved'
+                          ? '#d1fae5'
+                          : myReferralRecord.status === 'rejected'
+                            ? '#fee2e2'
+                            : myReferralRecord.status === 'frozen'
+                              ? '#e0f2fe'
+                              : '#fef3c7',
+                        color: myReferralRecord.status === 'approved'
+                          ? '#047857'
+                          : myReferralRecord.status === 'rejected'
+                            ? '#dc2626'
+                            : myReferralRecord.status === 'frozen'
+                              ? '#0369a1'
+                              : '#b45309'
+                      }}>
+                        Referral Status: <span style={{ textTransform: 'uppercase' }}>{myReferralRecord.status}</span>
+                        {myReferralRecord.status === 'rejected' && myReferralRecord.rejectionReason && (
+                          <div style={{ marginTop: '4px', fontSize: '11px', fontWeight: 500 }}>Reason: {myReferralRecord.rejectionReason}</div>
+                        )}
+                        {myReferralRecord.status === 'frozen' && (
+                          <div style={{ marginTop: '4px', fontSize: '11px', fontWeight: 500 }}>
+                            {myReferralRecord.frozenReason ? `Account Frozen: ${myReferralRecord.frozenReason}` : 'Your referral account has been frozen by your referrer.'}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  {userProfile.isLocked ? (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+                      <div style={{ backgroundColor: '#f8fafc', borderRadius: '14px', padding: '16px', border: '1px solid #e2e8f0', display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '13px' }}>
+                          <span style={{ color: '#64748b' }}>Full Name:</span>
+                          <span style={{ fontWeight: 600, color: '#0f172a' }}>{userProfile.name} {userProfile.surname}</span>
+                        </div>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '13px' }}>
+                          <span style={{ color: '#64748b' }}>Location:</span>
+                          <span style={{ fontWeight: 600, color: '#0f172a' }}>{userProfile.location}</span>
+                        </div>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '13px' }}>
+                          <span style={{ color: '#64748b' }}>Contact Number:</span>
+                          <span style={{ fontWeight: 600, color: '#0f172a' }}>{userProfile.contact}</span>
+                        </div>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '13px' }}>
+                          <span style={{ color: '#64748b' }}>Email Address:</span>
+                          <span style={{ fontWeight: 600, color: '#0f172a' }}>{userProfile.email}</span>
+                        </div>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '13px' }}>
+                          <span style={{ color: '#64748b' }}>Country &amp; Currency:</span>
+                          <span style={{ fontWeight: 700, color: '#059669' }}>{activeCurrency.countryName} ({activeCurrency.code} • {activeCurrency.symbol})</span>
+                        </div>
+                      </div>
+
+                      <div style={{ display: 'flex', gap: '10px' }}>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            playClickSound();
+                            setProfileForm(userProfile);
+                            setUserProfile(prev => ({ ...prev, isLocked: false }));
+                          }}
+                          style={{ flex: 1, padding: '12px', backgroundColor: '#0f172a', color: '#ffffff', border: 'none', borderRadius: '12px', fontSize: '14px', fontWeight: 700, cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px', boxShadow: '0 4px 12px rgba(15, 23, 42, 0.3)' }}
+                        >
+                          <Edit3 style={{ width: '16px', height: '16px' }} /> Edit Profile
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            playClickSound();
+                            handleSignOut();
+                          }}
+                          style={{ padding: '12px 16px', backgroundColor: '#fee2e2', color: '#dc2626', border: '1px solid #fecaca', borderRadius: '12px', fontSize: '14px', fontWeight: 700, cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px' }}
+                          title="Sign Out"
+                        >
+                          <LogOut style={{ width: '16px', height: '16px' }} />
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <form onSubmit={handleSaveProfile} style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
+                        <div>
+                          <label style={{ display: 'block', fontSize: '11px', fontWeight: 600, color: '#475569', marginBottom: '4px' }}>Name</label>
+                          <input
+                            type="text"
+                            required
+                            value={profileForm.name}
+                            onChange={(e) => setProfileForm(prev => ({ ...prev, name: e.target.value }))}
+                            placeholder="Name"
+                            style={{ width: '100%', padding: '10px 12px', borderRadius: '10px', border: '1px solid #cbd5e1', fontSize: '13px', backgroundColor: '#f8fafc', color: '#0f172a', outline: 'none', boxSizing: 'border-box' }}
+                          />
+                        </div>
+                        <div>
+                          <label style={{ display: 'block', fontSize: '11px', fontWeight: 600, color: '#475569', marginBottom: '4px' }}>Surname</label>
+                          <input
+                            type="text"
+                            required
+                            value={profileForm.surname}
+                            onChange={(e) => setProfileForm(prev => ({ ...prev, surname: e.target.value }))}
+                            placeholder="Surname"
+                            style={{ width: '100%', padding: '10px 12px', borderRadius: '10px', border: '1px solid #cbd5e1', fontSize: '13px', backgroundColor: '#f8fafc', color: '#0f172a', outline: 'none', boxSizing: 'border-box' }}
+                          />
+                        </div>
+                      </div>
+
+                      <div style={{ position: 'relative' }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
+                          <label style={{ fontSize: '11px', fontWeight: 600, color: '#475569' }}>Location (Choose 1 or Auto-Detect)</label>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              playClickSound();
+                              handleAutoDetectLocation();
+                            }}
+                            disabled={isAutoDetecting}
+                            style={{ background: 'none', border: 'none', color: '#2563eb', fontSize: '11px', fontWeight: 700, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '3px' }}
+                          >
+                            {isAutoDetecting ? <Loader2 style={{ width: '12px', height: '12px', animation: 'spin 1s linear infinite' }} /> : <Navigation style={{ width: '12px', height: '12px' }} />} Auto-Set Location
+                          </button>
+                        </div>
+                        <input
+                          type="text"
+                          required
+                          value={profileForm.location}
+                          onChange={(e) => handleProfileLocationInputChange(e.target.value)}
+                          placeholder="Type location or click Auto-Set..."
+                          style={{ width: '100%', padding: '10px 12px', borderRadius: '10px', border: '1px solid #cbd5e1', fontSize: '13px', backgroundColor: '#f8fafc', color: '#0f172a', outline: 'none', boxSizing: 'border-box' }}
+                        />
+                        {profileLocationSuggestions.length > 0 && (
+                          <div style={{ position: 'absolute', top: '100%', left: 0, right: 0, backgroundColor: '#ffffff', border: '1px solid #cbd5e1', borderRadius: '10px', marginTop: '4px', zIndex: 10, boxShadow: '0 10px 25px rgba(0,0,0,0.1)', overflow: 'hidden' }}>
+                            {profileLocationSuggestions.map((s, idx) => (
+                              <div
+                                key={idx}
+                                onClick={() => {
+                                  playClickSound();
+                                  const sCode = s?.address?.country_code ? String(s.address.country_code).toUpperCase() : undefined;
+                                  const sCountry = s?.address?.country || undefined;
+                                  if (sCode && localStorage.getItem('osm_currency_manual') !== 'true') {
+                                    applyDetectedCountry(sCode, sCountry, false);
+                                  }
+                                  setProfileForm(prev => ({
+                                    ...prev,
+                                    location: s.display_name,
+                                    ...(sCode ? { countryCode: sCode, countryName: sCountry || '' } : {})
+                                  }));
+                                  setProfileLocationSuggestions([]);
+                                }}
+                                style={{ padding: '8px 12px', fontSize: '12px', color: '#1e293b', cursor: 'pointer', borderBottom: idx < profileLocationSuggestions.length - 1 ? '1px solid #f1f5f9' : 'none' }}
+                              >
+                                📍 {s.display_name}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      <div>
+                        <label style={{ display: 'block', fontSize: '11px', fontWeight: 600, color: '#475569', marginBottom: '4px' }}>Contact Information</label>
+                        <input
+                          type="text"
+                          required
+                          value={profileForm.contact}
+                          onChange={(e) => setProfileForm(prev => ({ ...prev, contact: e.target.value }))}
+                          placeholder="Phone or WhatsApp"
+                          style={{ width: '100%', padding: '10px 12px', borderRadius: '10px', border: '1px solid #cbd5e1', fontSize: '13px', backgroundColor: '#f8fafc', color: '#0f172a', outline: 'none', boxSizing: 'border-box' }}
+                        />
+                      </div>
+
+                      <div>
+                        <label style={{ display: 'block', fontSize: '11px', fontWeight: 600, color: '#475569', marginBottom: '4px' }}>Email Information</label>
+                        <input
+                          type="email"
+                          required
+                          value={profileForm.email}
+                          onChange={(e) => setProfileForm(prev => ({ ...prev, email: e.target.value }))}
+                          placeholder="Email address"
+                          style={{ width: '100%', padding: '10px 12px', borderRadius: '10px', border: '1px solid #cbd5e1', fontSize: '13px', backgroundColor: '#f8fafc', color: '#0f172a', outline: 'none', boxSizing: 'border-box' }}
+                        />
+                      </div>
+
+                      <button
+                        type="submit"
+                        onClick={() => playClickSound()}
+                        style={{ width: '100%', padding: '12px', backgroundColor: '#2563eb', color: '#ffffff', border: 'none', borderRadius: '12px', fontSize: '14px', fontWeight: 700, cursor: 'pointer', marginTop: '6px', boxShadow: '0 4px 14px rgba(37, 99, 235, 0.4)' }}
+                      >
+                        Save Profile & Lock
+                      </button>
+                    </form>
+                  )}
+
+                  {/* MY SERVICES ONLINE / OFFLINE CONTROLS */}
+                  <div style={{ marginTop: '20px', borderTop: '1px solid #e2e8f0', paddingTop: '16px' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '10px' }}>
+                      <span style={{ fontSize: '13px', fontWeight: 700, color: '#0f172a', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                        <Briefcase style={{ width: '15px', height: '15px', color: '#2563eb' }} /> My Services ({myServices.length})
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          playClickSound();
+                          handleCreateService();
+                        }}
+                        style={{ backgroundColor: '#eff6ff', color: '#2563eb', border: '1px solid #bfdbfe', borderRadius: '8px', padding: '4px 10px', fontSize: '11px', fontWeight: 700, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '4px' }}
+                      >
+                        <PlusCircle style={{ width: '12px', height: '12px' }} /> Add
+                      </button>
+                    </div>
+                    {myServices.length === 0 ? (
+                      <p style={{ fontSize: '12px', color: '#64748b', margin: 0, textAlign: 'center', padding: '12px', backgroundColor: '#f8fafc', borderRadius: '12px', border: '1px solid #e2e8f0' }}>
+                        No services listed yet. Create a service to appear on the map and Seekers feed.
+                      </p>
+                    ) : (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                        {myServices.map(srv => {
+                          const isOnline = srv.isOnline !== false;
+                          return (
+                            <div key={srv.id} style={{ backgroundColor: isOnline ? '#f0fdf4' : '#f8fafc', border: isOnline ? '1px solid #bbf7d0' : '1px solid #e2e8f0', borderRadius: '12px', padding: '12px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px' }}>
+                              <div style={{ minWidth: 0, flex: 1 }}>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                                  <span style={{ fontSize: '13px', fontWeight: 700, color: '#0f172a', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{srv.name}</span>
+                                  <span style={{ fontSize: '10px', fontWeight: 700, padding: '2px 7px', borderRadius: '9999px', backgroundColor: '#dbeafe', color: '#1d4ed8', flexShrink: 0 }}>{srv.trade}</span>
+                                </div>
+                                {srv.description && (
+                                  <p style={{ fontSize: '11px', color: '#475569', margin: '4px 0 0 0', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{srv.description}</p>
+                                )}
+                                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '11px', fontWeight: 700, color: isOnline ? '#15803d' : '#64748b', marginTop: '4px' }}>
+                                  <span style={{ width: '6px', height: '6px', borderRadius: '50%', backgroundColor: isOnline ? '#16a34a' : '#94a3b8' }} />
+                                  {isOnline ? 'Online (Visible on Map & Seekers)' : 'Offline (Hidden from Map & Seekers)'}
+                                </span>
+                              </div>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    playClickSound();
+                                    handleOpenEditService(srv);
+                                  }}
+                                  style={{ backgroundColor: '#ffffff', color: '#2563eb', border: '1px solid #bfdbfe', borderRadius: '8px', padding: '6px', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
+                                  title="Edit Service"
+                                >
+                                  <Edit3 style={{ width: '14px', height: '14px' }} />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    playClickSound();
+                                    setServiceToDelete(srv);
+                                  }}
+                                  style={{ backgroundColor: '#ffffff', color: '#dc2626', border: '1px solid #fecaca', borderRadius: '8px', padding: '6px', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
+                                  title="Delete Service"
+                                >
+                                  <Trash2 style={{ width: '14px', height: '14px' }} />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    playClickSound();
+                                    handleToggleServiceOnline(srv);
+                                  }}
+                                  aria-label={isOnline ? 'Turn service off' : 'Turn service on'}
+                                  style={{ width: '46px', height: '26px', borderRadius: '9999px', backgroundColor: isOnline ? '#16a34a' : '#94a3b8', border: 'none', padding: '2px', cursor: 'pointer', position: 'relative', flexShrink: 0, transition: 'background-color 0.2s' }}
+                                >
+                                  <div style={{ width: '22px', height: '22px', borderRadius: '50%', backgroundColor: '#ffffff', transform: isOnline ? 'translateX(20px)' : 'translateX(0)', transition: 'transform 0.2s', boxShadow: '0 1px 3px rgba(0,0,0,0.2)' }} />
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                </>
+              )}
+
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* FULL SERVICE BOARD MODAL (Shown when clicked on Map or Profile button) */}
+      {selectedServiceProfile && (() => {
+        const boardService = services.find(s => s.id === selectedServiceProfile.id) || selectedServiceProfile;
+        const isBoardOnline = boardService.isOnline !== false;
+        const isBoardOwner = Boolean(boardService.userId && boardService.userId === (currentUid || auth.currentUser?.uid));
+        return (
+          <div style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(0,0,0,0.55)', backdropFilter: 'blur(6px)', zIndex: 2500, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px', boxSizing: 'border-box' }}>
+            <div style={{ backgroundColor: '#ffffff', borderRadius: '24px', width: '100%', maxWidth: '460px', padding: '28px 24px', boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.28)', position: 'relative', textAlign: 'center', maxHeight: '90vh', overflowY: 'auto', boxSizing: 'border-box' }}>
+              <button
+                type="button"
+                onClick={() => {
+                  playClickSound();
+                  setSelectedServiceProfile(null);
+                }}
+                style={{ position: 'absolute', top: '16px', right: '16px', background: 'none', border: 'none', cursor: 'pointer', padding: '4px', color: '#64748b' }}
+              >
+                <X style={{ width: '20px', height: '20px' }} />
+              </button>
+
+              {boardService.providerLogo ? (
+                <img src={boardService.providerLogo} alt="Logo" style={{ width: '80px', height: '80px', borderRadius: '50%', objectFit: 'cover', border: '3px solid #2563eb', margin: '0 auto 14px auto', boxShadow: '0 8px 20px rgba(37, 99, 235, 0.3)' }} />
+              ) : (
+                <div style={{ width: '80px', height: '80px', borderRadius: '50%', backgroundColor: '#2563eb', color: '#ffffff', fontSize: '26px', fontWeight: 700, display: 'flex', alignItems: 'center', justifyContent: 'center', margin: '0 auto 14px auto', boxShadow: '0 8px 20px rgba(37, 99, 235, 0.3)' }}>
+                  {boardService.name.split(' ').map(n => n[0]).join('').substring(0, 2).toUpperCase()}
+                </div>
+              )}
+
+              <h3 style={{ fontSize: '21px', fontWeight: 700, color: '#0f172a', margin: '0 0 6px 0' }}>{boardService.name}</h3>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px', marginBottom: '16px', flexWrap: 'wrap' }}>
+                <span style={{ display: 'inline-block', backgroundColor: '#dbeafe', color: '#1d4ed8', fontSize: '12px', fontWeight: 600, padding: '3px 12px', borderRadius: '9999px' }}>
+                  {boardService.trade} Provider
+                </span>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', backgroundColor: isBoardOnline ? '#dcfce7' : '#f1f5f9', color: isBoardOnline ? '#15803d' : '#64748b', fontSize: '11px', fontWeight: 700, padding: '3px 10px', borderRadius: '9999px' }}>
+                  <span style={{ width: '6px', height: '6px', borderRadius: '50%', backgroundColor: isBoardOnline ? '#16a34a' : '#94a3b8' }} />
+                  {isBoardOnline ? 'Online' : 'Offline'}
+                </span>
+              </div>
+
+              {boardService.description && (
+                <div style={{ backgroundColor: '#f8fafc', borderRadius: '14px', padding: '12px 14px', border: '1px solid #e2e8f0', textAlign: 'left', marginBottom: '12px' }}>
+                  <div style={{ fontSize: '11px', fontWeight: 700, color: '#64748b', marginBottom: '4px', textTransform: 'uppercase' }}>Service Description</div>
+                  <p style={{ fontSize: '13px', color: '#1e293b', margin: 0, lineHeight: 1.5 }}>{boardService.description}</p>
+                </div>
+              )}
+
+              <div style={{ backgroundColor: '#f8fafc', borderRadius: '16px', padding: '16px', border: '1px solid #e2e8f0', textAlign: 'left', display: 'flex', flexDirection: 'column', gap: '10px', marginBottom: '14px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', gap: '12px', fontSize: '13px' }}>
+                  <span style={{ color: '#64748b', flexShrink: 0 }}>Work Trade:</span>
+                  <span style={{ fontWeight: 600, color: '#0f172a', textAlign: 'right' }}>{boardService.trade}</span>
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', gap: '12px', fontSize: '13px' }}>
+                  <span style={{ color: '#64748b', flexShrink: 0 }}>Location:</span>
+                  <span style={{ fontWeight: 600, color: '#0f172a', textAlign: 'right' }}>{boardService.location}</span>
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', gap: '12px', fontSize: '13px' }}>
+                  <span style={{ color: '#64748b', flexShrink: 0 }}>Map Coordinates:</span>
+                  <span style={{ fontWeight: 600, color: '#475569', textAlign: 'right' }}>{Number(boardService.lat).toFixed(4)}, {Number(boardService.lng).toFixed(4)}</span>
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', gap: '12px', fontSize: '13px' }}>
+                  <span style={{ color: '#64748b', flexShrink: 0 }}>Contact:</span>
+                  <span style={{ fontWeight: 600, color: '#059669', textAlign: 'right' }}>{boardService.contact}</span>
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', gap: '12px', fontSize: '13px' }}>
+                  <span style={{ color: '#64748b', flexShrink: 0 }}>Rating:</span>
+                  <span style={{ fontWeight: 600, color: '#b45309', display: 'flex', alignItems: 'center', gap: '4px' }}>
+                    ⭐ {boardService.rating}
+                    {boardService.ratingCount ? ` (${boardService.ratingCount} reviews)` : ' (New)'}
+                  </span>
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', gap: '12px', fontSize: '13px' }}>
+                  <span style={{ color: '#64748b', flexShrink: 0 }}>Completed GiGs:</span>
+                  <span style={{ fontWeight: 600, color: '#059669' }}>{boardService.completedGigs || 0}</span>
+                </div>
+              </div>
+
+              {boardService.lastRating && (
+                <div style={{ backgroundColor: '#fffbeb', border: '1px solid #fde68a', borderRadius: '14px', padding: '10px 14px', textAlign: 'left', marginBottom: '16px' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: boardService.lastReview ? '4px' : 0 }}>
+                    <span style={{ fontSize: '11px', fontWeight: 700, color: '#b45309', textTransform: 'uppercase' }}>Latest Client Review</span>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '2px' }}>
+                      {[1, 2, 3, 4, 5].map(starNum => (
+                        <Star
+                          key={starNum}
+                          style={{
+                            width: '12px',
+                            height: '12px',
+                            fill: starNum <= (boardService.lastRating || 0) ? '#f59e0b' : 'transparent',
+                            color: starNum <= (boardService.lastRating || 0) ? '#f59e0b' : '#cbd5e1'
+                          }}
+                        />
+                      ))}
+                    </div>
+                  </div>
+                  {boardService.lastReview && (
+                    <p style={{ fontSize: '12px', color: '#78350f', fontStyle: 'italic', margin: 0 }}>"{boardService.lastReview}"</p>
+                  )}
+                </div>
+              )}
+
+              {/* Owner Controls from Map & App */}
+              {isBoardOwner && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', marginBottom: '14px', padding: '12px', borderRadius: '14px', backgroundColor: '#f8fafc', border: '1px solid #e2e8f0' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                    <span style={{ fontSize: '12px', fontWeight: 700, color: isBoardOnline ? '#166534' : '#475569', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                      <Power style={{ width: '14px', height: '14px' }} />
+                      {isBoardOnline ? 'Service Status: Online' : 'Service Status: Offline'}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        playClickSound();
+                        handleToggleServiceOnline(boardService);
+                      }}
+                      aria-label={isBoardOnline ? 'Turn service off' : 'Turn service on'}
+                      style={{ width: '44px', height: '24px', borderRadius: '9999px', backgroundColor: isBoardOnline ? '#16a34a' : '#94a3b8', border: 'none', padding: '2px', cursor: 'pointer', position: 'relative', transition: 'background-color 0.2s' }}
+                    >
+                      <div style={{ width: '20px', height: '20px', borderRadius: '50%', backgroundColor: '#ffffff', transform: isBoardOnline ? 'translateX(20px)' : 'translateX(0)', transition: 'transform 0.2s', boxShadow: '0 1px 3px rgba(0,0,0,0.2)' }} />
+                    </button>
+                  </div>
+
+                  <div style={{ display: 'flex', gap: '8px' }}>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        playClickSound();
+                        handleOpenEditService(boardService);
+                      }}
+                      style={{ flex: 1, padding: '9px 12px', backgroundColor: '#eff6ff', color: '#2563eb', border: '1px solid #bfdbfe', borderRadius: '10px', fontSize: '13px', fontWeight: 700, cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px' }}
+                    >
+                      <Edit3 style={{ width: '14px', height: '14px' }} /> Edit Service
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        playClickSound();
+                        setServiceToDelete(boardService);
+                      }}
+                      style={{ flex: 1, padding: '9px 12px', backgroundColor: '#fef2f2', color: '#dc2626', border: '1px solid #fecaca', borderRadius: '10px', fontSize: '13px', fontWeight: 700, cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px' }}
+                    >
+                      <Trash2 style={{ width: '14px', height: '14px' }} /> Delete Service
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <button
+                type="button"
+                disabled={!isBoardOnline}
+                onClick={() => {
+                  playClickSound();
+                  setSelectedServiceProfile(null);
+                  handleHireService(boardService);
+                }}
+                style={{ width: '100%', padding: '12px', backgroundColor: isBoardOnline ? '#0f172a' : '#cbd5e1', color: isBoardOnline ? '#ffffff' : '#64748b', border: 'none', borderRadius: '12px', fontSize: '14px', fontWeight: 700, cursor: isBoardOnline ? 'pointer' : 'not-allowed', boxShadow: isBoardOnline ? '0 4px 12px rgba(15, 23, 42, 0.3)' : 'none' }}
+              >
+                {isBoardOnline ? `Hire ${boardService.name}` : 'Service Currently Offline'}
+              </button>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* DELETE SERVICE CONFIRMATION MODAL */}
+      {serviceToDelete && (
+        <div style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(0,0,0,0.6)', backdropFilter: 'blur(6px)', zIndex: 2800, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px', boxSizing: 'border-box' }}>
+          <div style={{ backgroundColor: '#ffffff', borderRadius: '24px', width: '100%', maxWidth: '380px', padding: '24px', boxShadow: '0 25px 50px -12px rgba(0,0,0,0.3)', textAlign: 'center', boxSizing: 'border-box' }}>
+            <div style={{ width: '56px', height: '56px', borderRadius: '50%', backgroundColor: '#fee2e2', color: '#dc2626', display: 'flex', alignItems: 'center', justifyContent: 'center', margin: '0 auto 14px auto' }}>
+              <Trash2 style={{ width: '28px', height: '28px' }} />
+            </div>
+            <h3 style={{ fontSize: '18px', fontWeight: 700, color: '#0f172a', margin: '0 0 8px 0' }}>Delete Service?</h3>
+            <p style={{ fontSize: '13px', color: '#475569', margin: '0 0 20px 0', lineHeight: 1.5 }}>
+              Are you sure you want to delete <strong>{serviceToDelete.name}</strong> ({serviceToDelete.trade})? It will be removed from the map and Seekers.
+            </p>
+            <div style={{ display: 'flex', gap: '10px' }}>
+              <button
+                type="button"
+                disabled={isDeletingService}
+                onClick={() => {
+                  playClickSound();
+                  setServiceToDelete(null);
+                }}
+                style={{ flex: 1, padding: '11px', backgroundColor: '#f1f5f9', color: '#334155', border: '1px solid #cbd5e1', borderRadius: '12px', fontSize: '14px', fontWeight: 700, cursor: 'pointer' }}
+              >
+                Keep Service
+              </button>
+              <button
+                type="button"
+                disabled={isDeletingService}
+                onClick={() => {
+                  playClickSound();
+                  handleConfirmDeleteService();
+                }}
+                style={{ flex: 1, padding: '11px', backgroundColor: '#dc2626', color: '#ffffff', border: 'none', borderRadius: '12px', fontSize: '14px', fontWeight: 700, cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px' }}
+              >
+                {isDeletingService ? <Loader2 style={{ width: '16px', height: '16px', animation: 'spin 1s linear infinite' }} /> : 'Delete'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* CREATE / EDIT SERVICE MODAL FORM */}
+      {createModalOpen && (
+        <div style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(0,0,0,0.5)', backdropFilter: 'blur(6px)', zIndex: 2600, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px', boxSizing: 'border-box' }}>
+          <div style={{ backgroundColor: '#ffffff', borderRadius: '24px', width: '100%', maxWidth: '480px', padding: '24px', boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.25)', position: 'relative', maxHeight: '90vh', overflowY: 'auto', boxSizing: 'border-box' }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '20px' }}>
+              <h3 style={{ fontSize: '18px', fontWeight: 700, color: '#0f172a', margin: 0, display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <Briefcase style={{ width: '20px', height: '20px', color: '#2563eb' }} /> {editingService ? 'Edit Work Trade Service' : 'Create Work Trade Service'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => {
+                  playClickSound();
+                  setCreateModalOpen(false);
+                  setEditingService(null);
+                }}
+                style={{ background: 'none', border: 'none', cursor: 'pointer', padding: '4px', color: '#64748b' }}
+              >
+                <X style={{ width: '20px', height: '20px' }} />
+              </button>
+            </div>
+
+            <form onSubmit={handleCreateServiceSubmit} style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+              {/* Work Trade Selection */}
+              <div>
+                <label style={{ display: 'block', fontSize: '12px', fontWeight: 600, color: '#475569', marginBottom: '6px' }}>Work Trade</label>
+                <select
+                  value={trade}
+                  onChange={(e) => setTrade(e.target.value)}
+                  style={{ width: '100%', padding: '10px 14px', borderRadius: '12px', border: '1px solid #cbd5e1', fontSize: '14px', backgroundColor: '#f8fafc', color: '#0f172a', outline: 'none', boxSizing: 'border-box' }}
+                >
+                  {WORK_TRADES.map(t => (
+                    <option key={t} value={t}>{t}</option>
+                  ))}
+                </select>
+              </div>
+
+              {/* Name or Company Name */}
+              <div>
+                <label style={{ display: 'block', fontSize: '12px', fontWeight: 600, color: '#475569', marginBottom: '6px' }}>Name or Company Name</label>
+                <input
+                  type="text"
+                  required
+                  value={providerName}
+                  onChange={(e) => setProviderName(e.target.value)}
+                  placeholder="e.g. Apex Electrical Services"
+                  style={{ width: '100%', padding: '10px 14px', borderRadius: '12px', border: '1px solid #cbd5e1', fontSize: '14px', backgroundColor: '#f8fafc', color: '#0f172a', outline: 'none', boxSizing: 'border-box' }}
+                />
+              </div>
+
+              {/* Service Description */}
+              <div>
+                <label style={{ display: 'block', fontSize: '12px', fontWeight: 600, color: '#475569', marginBottom: '6px' }}>Service Description</label>
+                <textarea
+                  required
+                  maxLength={500}
+                  rows={3}
+                  value={serviceDescription}
+                  onChange={(e) => setServiceDescription(e.target.value)}
+                  placeholder="Describe your service, experience, and what you offer..."
+                  style={{ width: '100%', padding: '10px 14px', borderRadius: '12px', border: '1px solid #cbd5e1', fontSize: '14px', backgroundColor: '#f8fafc', color: '#0f172a', outline: 'none', boxSizing: 'border-box', resize: 'vertical', fontFamily: 'inherit' }}
+                />
+              </div>
+
+              {/* Location with Suggestions */}
+              <div style={{ position: 'relative' }}>
+                <label style={{ display: 'block', fontSize: '12px', fontWeight: 600, color: '#475569', marginBottom: '6px' }}>Location (City, Area, or Province)</label>
+                <input
+                  type="text"
+                  required
+                  value={locationInput}
+                  onChange={(e) => handleLocationInputChange(e.target.value)}
+                  placeholder="e.g. London, UK or Ontario, Canada"
+                  style={{ width: '100%', padding: '10px 14px', borderRadius: '12px', border: '1px solid #cbd5e1', fontSize: '14px', backgroundColor: '#f8fafc', color: '#0f172a', outline: 'none', boxSizing: 'border-box' }}
+                />
+                {locationSuggestions.length > 0 && (
+                  <div style={{ position: 'absolute', top: '100%', left: 0, right: 0, backgroundColor: '#ffffff', border: '1px solid #cbd5e1', borderRadius: '12px', marginTop: '4px', zIndex: 10, boxShadow: '0 10px 25px rgba(0,0,0,0.1)', overflow: 'hidden' }}>
+                    {locationSuggestions.map((s, idx) => (
+                      <div
+                        key={idx}
+                        onClick={() => {
+                          setLocationInput(s.display_name);
+                          setLocationSuggestions([]);
+                        }}
+                        style={{ padding: '10px 14px', fontSize: '13px', color: '#1e293b', cursor: 'pointer', borderBottom: idx < locationSuggestions.length - 1 ? '1px solid #f1f5f9' : 'none' }}
+                      >
+                        📍 {s.display_name}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Contact Information */}
+              <div>
+                <label style={{ display: 'block', fontSize: '12px', fontWeight: 600, color: '#475569', marginBottom: '6px' }}>Contact Information</label>
+                <input
+                  type="text"
+                  required
+                  value={contactInfo}
+                  onChange={(e) => setContactInfo(e.target.value)}
+                  placeholder="Phone number, email, or WhatsApp"
+                  style={{ width: '100%', padding: '10px 14px', borderRadius: '12px', border: '1px solid #cbd5e1', fontSize: '14px', backgroundColor: '#f8fafc', color: '#0f172a', outline: 'none', boxSizing: 'border-box' }}
+                />
+              </div>
+
+              {/* Submit Button */}
+              <button
+                type="submit"
+                disabled={isCreating}
+                style={{ width: '100%', padding: '12px', backgroundColor: '#2563eb', color: '#ffffff', border: 'none', borderRadius: '12px', fontSize: '15px', fontWeight: 700, cursor: 'pointer', marginTop: '8px', boxShadow: '0 4px 14px rgba(37, 99, 235, 0.4)', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px' }}
+              >
+                {isCreating ? <Loader2 style={{ width: '18px', height: '18px', animation: 'spin 1s linear infinite' }} /> : (editingService ? 'Save Changes' : 'Create Service')}
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* CONGRATULATIONS SUCCESS POPUP ANIMATION */}
+      {successModalOpen && (
+        <div style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(0,0,0,0.6)', backdropFilter: 'blur(8px)', zIndex: 3000, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px', boxSizing: 'border-box' }}>
+          <div style={{ backgroundColor: '#ffffff', borderRadius: '24px', width: '100%', maxWidth: '380px', padding: '32px 24px', textAlign: 'center', boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.3)', animation: 'bounceIn 0.5s cubic-bezier(0.175, 0.885, 0.32, 1.275)', boxSizing: 'border-box' }}>
+            <div style={{ width: '64px', height: '64px', borderRadius: '50%', backgroundColor: '#d1fae5', color: '#059669', display: 'flex', alignItems: 'center', justifyContent: 'center', margin: '0 auto 16px auto' }}>
+              <CheckCircle2 style={{ width: '36px', height: '36px' }} />
+            </div>
+            <h3 style={{ fontSize: '20px', fontWeight: 700, color: '#0f172a', margin: '0 0 8px 0', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px' }}>
+              Congratulations! <Sparkles style={{ width: '20px', height: '20px', color: '#f59e0b' }} />
+            </h3>
+            <p style={{ fontSize: '14px', color: '#475569', margin: '0 0 24px 0', lineHeight: 1.5 }}>
+              {successMessage}
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                playClickSound();
+                setSuccessModalOpen(false);
+                if (successMessage.includes('Verification complete')) {
+                  setActiveTab('gigs');
+                }
+              }}
+              style={{ width: '100%', padding: '12px', backgroundColor: '#0f172a', color: '#ffffff', border: 'none', borderRadius: '12px', fontSize: '14px', fontWeight: 700, cursor: 'pointer' }}
+            >
+              Continue
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* SETTINGS MODAL */}
+      {settingsModalOpen && (
+        <div style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(0,0,0,0.5)', backdropFilter: 'blur(6px)', zIndex: 2800, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px', boxSizing: 'border-box' }}>
+          <div style={{ backgroundColor: '#ffffff', borderRadius: '24px', width: '100%', maxWidth: '420px', maxHeight: '88vh', overflowY: 'auto', padding: '24px', boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.25)', position: 'relative', boxSizing: 'border-box' }}>
+            {/* Modal Header */}
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '20px', borderBottom: '1px solid #f1f5f9', paddingBottom: '14px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <div style={{ width: '32px', height: '32px', borderRadius: '8px', backgroundColor: '#eff6ff', color: '#2563eb', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                  <Settings style={{ width: '18px', height: '18px' }} />
+                </div>
+                <h3 style={{ fontSize: '18px', fontWeight: 700, color: '#0f172a', margin: 0 }}>Settings</h3>
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    playClickSound();
+                    setActiveFeatureInfo('settings');
+                  }}
+                  style={{ width: '28px', height: '28px', borderRadius: '50%', backgroundColor: '#eff6ff', color: '#2563eb', border: '1px solid #bfdbfe', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', padding: 0 }}
+                  title="About Settings"
+                  aria-label="About Settings feature"
+                >
+                  <Info style={{ width: '15px', height: '15px' }} />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    playClickSound();
+                    setSettingsModalOpen(false);
+                  }}
+                  style={{ background: 'none', border: 'none', cursor: 'pointer', padding: '4px', color: '#64748b' }}
+                  title="Close"
+                >
+                  <X style={{ width: '20px', height: '20px' }} />
+                </button>
+              </div>
+            </div>
+
+            {/* Sound Effects Toggle Setting */}
+            <div style={{ backgroundColor: '#f8fafc', borderRadius: '16px', padding: '16px', border: '1px solid #e2e8f0', marginBottom: '16px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+                  <div style={{ width: '36px', height: '36px', borderRadius: '10px', backgroundColor: soundEnabled ? '#dbeafe' : '#f1f5f9', color: soundEnabled ? '#2563eb' : '#94a3b8', display: 'flex', alignItems: 'center', justifyContent: 'center', transition: 'all 0.2s' }}>
+                    {soundEnabled ? <Volume2 style={{ width: '20px', height: '20px' }} /> : <VolumeX style={{ width: '20px', height: '20px' }} />}
+                  </div>
+                  <div>
+                    <h4 style={{ fontSize: '14px', fontWeight: 700, color: '#0f172a', margin: 0 }}>Icon Feature Sounds</h4>
+                    <p style={{ fontSize: '12px', color: '#64748b', margin: '2px 0 0 0' }}>Play audio on clicking icon features and buttons</p>
+                  </div>
+                </div>
+
+                {/* Switch Toggle Button */}
+                <button
+                  type="button"
+                  onClick={handleToggleSound}
+                  style={{
+                    position: 'relative',
+                    width: '50px',
+                    height: '28px',
+                    borderRadius: '9999px',
+                    backgroundColor: soundEnabled ? '#2563eb' : '#cbd5e1',
+                    border: 'none',
+                    cursor: 'pointer',
+                    transition: 'background-color 0.2s',
+                    padding: 0,
+                    outline: 'none',
+                    flexShrink: 0
+                  }}
+                  title={soundEnabled ? 'Turn sound off' : 'Turn sound on'}
+                >
+                  <span
+                    style={{
+                      position: 'absolute',
+                      top: '3px',
+                      left: soundEnabled ? '25px' : '3px',
+                      width: '22px',
+                      height: '22px',
+                      borderRadius: '50%',
+                      backgroundColor: '#ffffff',
+                      boxShadow: '0 2px 4px rgba(0,0,0,0.2)',
+                      transition: 'left 0.2s'
+                    }}
+                  />
+                </button>
+              </div>
+
+              <div style={{ marginTop: '12px', paddingTop: '10px', borderTop: '1px solid #e2e8f0', display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '12px', color: '#64748b' }}>
+                <span>Current status:</span>
+                <span style={{ fontWeight: 700, color: soundEnabled ? '#059669' : '#64748b' }}>
+                  {soundEnabled ? '🔊 Sound Enabled' : '🔇 Muted'}
+                </span>
+              </div>
+            </div>
+
+            {/* Notifications & Bell Sound Setting */}
+            <div style={{ backgroundColor: '#f8fafc', borderRadius: '16px', padding: '16px', border: '1px solid #e2e8f0', marginBottom: '16px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '12px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+                  <div style={{ width: '36px', height: '36px', borderRadius: '10px', backgroundColor: notificationsEnabled ? '#fef3c7' : '#f1f5f9', color: notificationsEnabled ? '#d97706' : '#94a3b8', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
+                    <Bell style={{ width: '20px', height: '20px' }} />
+                  </div>
+                  <div>
+                    <h4 style={{ fontSize: '14px', fontWeight: 700, color: '#0f172a', margin: 0 }}>Notifications</h4>
+                    <p style={{ fontSize: '12px', color: '#64748b', margin: '2px 0 0 0' }}>Receive latest service &amp; market item posts</p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    playClickSound();
+                    handleToggleNotifications(!notificationsEnabled);
+                  }}
+                  style={{
+                    position: 'relative',
+                    width: '50px',
+                    height: '28px',
+                    borderRadius: '9999px',
+                    backgroundColor: notificationsEnabled ? '#f59e0b' : '#cbd5e1',
+                    border: 'none',
+                    cursor: 'pointer',
+                    transition: 'background-color 0.2s',
+                    padding: 0,
+                    outline: 'none',
+                    flexShrink: 0
+                  }}
+                  title={notificationsEnabled ? 'Turn notifications off' : 'Turn notifications on'}
+                >
+                  <span
+                    style={{
+                      position: 'absolute',
+                      top: '3px',
+                      left: notificationsEnabled ? '25px' : '3px',
+                      width: '22px',
+                      height: '22px',
+                      borderRadius: '50%',
+                      backgroundColor: '#ffffff',
+                      boxShadow: '0 2px 4px rgba(0,0,0,0.2)',
+                      transition: 'left 0.2s'
+                    }}
+                  />
+                </button>
+              </div>
+
+              {notificationsEnabled && (
+                <div style={{ display: 'flex', gap: '8px', marginBottom: '12px' }}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      playClickSound();
+                      handleToggleNotifyServices(!notifyServicesEnabled);
+                    }}
+                    style={{
+                      flex: 1,
+                      padding: '8px 10px',
+                      borderRadius: '10px',
+                      border: notifyServicesEnabled ? '1.5px solid #2563eb' : '1px solid #cbd5e1',
+                      backgroundColor: notifyServicesEnabled ? '#eff6ff' : '#ffffff',
+                      color: notifyServicesEnabled ? '#1d4ed8' : '#64748b',
+                      fontSize: '12px',
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: '6px'
+                    }}
+                  >
+                    <CheckCircle2 style={{ width: '14px', height: '14px', opacity: notifyServicesEnabled ? 1 : 0.35 }} />
+                    Latest Services
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      playClickSound();
+                      handleToggleNotifyItems(!notifyItemsEnabled);
+                    }}
+                    style={{
+                      flex: 1,
+                      padding: '8px 10px',
+                      borderRadius: '10px',
+                      border: notifyItemsEnabled ? '1.5px solid #059669' : '1px solid #cbd5e1',
+                      backgroundColor: notifyItemsEnabled ? '#ecfdf5' : '#ffffff',
+                      color: notifyItemsEnabled ? '#047857' : '#64748b',
+                      fontSize: '12px',
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: '6px'
+                    }}
+                  >
+                    <CheckCircle2 style={{ width: '14px', height: '14px', opacity: notifyItemsEnabled ? 1 : 0.35 }} />
+                    Latest Items
+                  </button>
+                </div>
+              )}
+
+              {/* Notification Bell Sound Toggle */}
+              <div style={{ paddingTop: '10px', borderTop: '1px solid #e2e8f0', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+                <div>
+                  <div style={{ fontSize: '13px', fontWeight: 700, color: '#0f172a' }}>Notification Bell Sound</div>
+                  <div style={{ fontSize: '11px', color: '#64748b' }}>
+                    {notificationSoundEnabled ? '🔔 Bell chime plays on new messages' : '🔕 Bell sound is turned off'}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleToggleNotificationSound}
+                  style={{
+                    position: 'relative',
+                    width: '46px',
+                    height: '26px',
+                    borderRadius: '9999px',
+                    backgroundColor: notificationSoundEnabled ? '#059669' : '#cbd5e1',
+                    border: 'none',
+                    cursor: 'pointer',
+                    transition: 'background-color 0.2s',
+                    padding: 0,
+                    outline: 'none',
+                    flexShrink: 0
+                  }}
+                  title={notificationSoundEnabled ? 'Turn bell sound off' : 'Turn bell sound on'}
+                >
+                  <span
+                    style={{
+                      position: 'absolute',
+                      top: '3px',
+                      left: notificationSoundEnabled ? '23px' : '3px',
+                      width: '20px',
+                      height: '20px',
+                      borderRadius: '50%',
+                      backgroundColor: '#ffffff',
+                      boxShadow: '0 2px 4px rgba(0,0,0,0.2)',
+                      transition: 'left 0.2s'
+                    }}
+                  />
+                </button>
+              </div>
+            </div>
+
+            {/* Nearby Services Miles Radius Setting */}
+            <div style={{ backgroundColor: '#f8fafc', borderRadius: '16px', padding: '16px', border: '1px solid #e2e8f0', marginBottom: '16px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '10px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                  <div style={{ width: '36px', height: '36px', borderRadius: '10px', backgroundColor: '#dbeafe', color: '#2563eb', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
+                    <Compass style={{ width: '20px', height: '20px' }} />
+                  </div>
+                  <div>
+                    <h4 style={{ fontSize: '14px', fontWeight: 700, color: '#0f172a', margin: 0 }}>Nearby Services Distance</h4>
+                    <p style={{ fontSize: '11px', color: '#64748b', margin: '2px 0 0 0' }}>
+                      Show services within <strong>{nearbyMilesRadius} miles</strong>
+                    </p>
+                  </div>
+                </div>
+              </div>
+              <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', alignItems: 'center' }}>
+                {[2, 5, 10, 25, 50].map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    onClick={() => {
+                      playClickSound();
+                      handleChangeNearbyMiles(m);
+                    }}
+                    style={{
+                      padding: '5px 10px',
+                      borderRadius: '9999px',
+                      border: nearbyMilesRadius === m ? '1px solid #2563eb' : '1px solid #cbd5e1',
+                      backgroundColor: nearbyMilesRadius === m ? '#2563eb' : '#ffffff',
+                      color: nearbyMilesRadius === m ? '#ffffff' : '#334155',
+                      fontSize: '11px',
+                      fontWeight: 700,
+                      cursor: 'pointer'
+                    }}
+                  >
+                    {m} mi
+                  </button>
+                ))}
+                <div style={{ display: 'flex', alignItems: 'center', gap: '4px', marginLeft: 'auto' }}>
+                  <input
+                    type="number"
+                    min={0.5}
+                    max={500}
+                    step="0.5"
+                    value={customMilesInput}
+                    onChange={(e) => {
+                      setCustomMilesInput(e.target.value);
+                      const val = parseFloat(e.target.value);
+                      if (isFinite(val) && val >= 0.5) {
+                        handleChangeNearbyMiles(val);
+                      }
+                    }}
+                    style={{ width: '58px', padding: '5px 6px', borderRadius: '8px', border: '1px solid #cbd5e1', fontSize: '12px', fontWeight: 700, textAlign: 'center', backgroundColor: '#ffffff', color: '#0f172a', outline: 'none' }}
+                  />
+                  <span style={{ fontSize: '12px', color: '#64748b', fontWeight: 600 }}>mi</span>
+                </div>
+              </div>
+            </div>
+
+            {/* Country & Currency Setting */}
+            <div style={{ backgroundColor: '#f8fafc', borderRadius: '16px', padding: '16px', border: '1px solid #e2e8f0', marginBottom: '16px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', marginBottom: '10px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                  <div style={{ width: '36px', height: '36px', borderRadius: '10px', backgroundColor: '#d1fae5', color: '#059669', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
+                    <Coins style={{ width: '20px', height: '20px' }} />
+                  </div>
+                  <div>
+                    <h4 style={{ fontSize: '14px', fontWeight: 700, color: '#0f172a', margin: 0 }}>Country &amp; Currency</h4>
+                    <p style={{ fontSize: '11px', color: '#64748b', margin: '2px 0 0 0' }}>
+                      Active: <strong>{activeCurrency.code} ({activeCurrency.symbol})</strong> — {activeCurrency.name}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={isDetectingCountry}
+                  onClick={() => {
+                    playClickSound();
+                    handleAutoDetectCountryCurrency();
+                  }}
+                  style={{ backgroundColor: '#ecfdf5', color: '#047857', border: '1px solid #a7f3d0', borderRadius: '8px', padding: '6px 10px', fontSize: '11px', fontWeight: 700, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '4px', flexShrink: 0 }}
+                >
+                  {isDetectingCountry ? <Loader2 style={{ width: '12px', height: '12px', animation: 'spin 1s linear infinite' }} /> : <Compass style={{ width: '12px', height: '12px' }} />}
+                  Auto-Detect
+                </button>
+              </div>
+              <select
+                value={activeCurrency.countryCode}
+                onChange={(e) => {
+                  playClickSound();
+                  const chosen = COUNTRY_CURRENCY_MAP[e.target.value];
+                  if (chosen) {
+                    applyDetectedCountry(chosen.countryCode, chosen.countryName, true);
+                  }
+                }}
+                aria-label="Select country currency"
+                style={{ width: '100%', padding: '9px 12px', borderRadius: '10px', border: '1px solid #cbd5e1', fontSize: '13px', fontWeight: 600, backgroundColor: '#ffffff', color: '#0f172a', outline: 'none', boxSizing: 'border-box' }}
+              >
+                {Object.values(COUNTRY_CURRENCY_MAP)
+                  .slice()
+                  .sort((a, b) => a.countryName.localeCompare(b.countryName))
+                  .map((c) => (
+                    <option key={c.countryCode} value={c.countryCode}>
+                      {c.countryName} — {c.code} ({c.symbol})
+                    </option>
+                  ))}
+              </select>
+            </div>
+
+            {/* Account & Verification Status */}
+            <div style={{ backgroundColor: '#f8fafc', borderRadius: '16px', padding: '16px', border: '1px solid #e2e8f0', marginBottom: '20px' }}>
+              <h4 style={{ fontSize: '13px', fontWeight: 700, color: '#0f172a', margin: '0 0 10px 0' }}>Account & Verification</h4>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', fontSize: '12px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                  <span style={{ color: '#64748b' }}>Account Email:</span>
+                  <span style={{ fontWeight: 600, color: '#0f172a' }}>{userProfile.email || 'Not signed in'}</span>
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <span style={{ color: '#64748b' }}>Status:</span>
+                  <span style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '4px',
+                    fontSize: '11px',
+                    fontWeight: 700,
+                    padding: '2px 8px',
+                    borderRadius: '9999px',
+                    backgroundColor: userProfile.isVerified ? '#d1fae5' : '#fef3c7',
+                    color: userProfile.isVerified ? '#059669' : '#b45309'
+                  }}>
+                    {userProfile.isVerified ? '✓ Verified Account' : 'Pending Verification'}
+                  </span>
+                </div>
+                {userProfile.isVerified && (
+                  <p style={{ margin: '4px 0 0 0', fontSize: '11px', color: '#64748b', lineHeight: 1.4 }}>
+                    Your verified profile is remembered. Live selfie is attached as your profile logo.
+                  </p>
+                )}
+              </div>
+            </div>
+
+            {/* App Trust & Self-Funded Tile in Settings */}
+            <div style={{ backgroundColor: '#f0fdf4', borderRadius: '16px', padding: '14px 16px', border: '1px solid #bbf7d0', marginBottom: '16px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0 }}>
+                  <ShieldCheck style={{ width: '22px', height: '22px', color: '#059669', flexShrink: 0 }} />
+                  <div style={{ minWidth: 0 }}>
+                    <h4 style={{ fontSize: '13px', fontWeight: 700, color: '#14532d', margin: 0 }}>Self-Funded &amp; Trusted App</h4>
+                    <p style={{ fontSize: '11px', color: '#166534', margin: '2px 0 0 0' }}>Learn how NewGiGs protects your privacy &amp; safety</p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    playClickSound();
+                    setShowTrustBoard(true);
+                  }}
+                  style={{ backgroundColor: '#059669', color: '#ffffff', border: 'none', borderRadius: '8px', padding: '6px 12px', fontSize: '11px', fontWeight: 700, cursor: 'pointer', flexShrink: 0 }}
+                >
+                  View
+                </button>
+              </div>
+            </div>
+
+            {/* Done Button */}
+            <button
+              type="button"
+              onClick={() => {
+                playClickSound();
+                setSettingsModalOpen(false);
+              }}
+              style={{ width: '100%', padding: '12px', backgroundColor: '#0f172a', color: '#ffffff', border: 'none', borderRadius: '12px', fontSize: '14px', fontWeight: 700, cursor: 'pointer', boxShadow: '0 4px 12px rgba(15, 23, 42, 0.2)' }}
+            >
+              Done
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* WAITING FOR SERVICE ACCEPTANCE CIRCLE LOADING MODAL */}
+      {waitingForAccept && hiredService && (
+        <div style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(0,0,0,0.6)', backdropFilter: 'blur(8px)', zIndex: 2850, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px', boxSizing: 'border-box' }}>
+          <div style={{ backgroundColor: '#ffffff', borderRadius: '24px', width: '100%', maxWidth: '380px', padding: '32px 24px', textAlign: 'center', boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.3)', animation: 'bounceIn 0.4s ease-out', boxSizing: 'border-box' }}>
+            {/* Circular Loading Spinner Ring around Service Avatar */}
+            <div style={{ position: 'relative', width: '96px', height: '96px', margin: '0 auto 20px auto', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+              <div style={{ position: 'absolute', inset: 0, borderRadius: '50%', border: '4px solid #dbeafe', borderTopColor: '#2563eb', animation: 'spin 1s linear infinite' }} />
+              {hiredService.providerLogo ? (
+                <img src={hiredService.providerLogo} alt="Service" style={{ width: '74px', height: '74px', borderRadius: '50%', objectFit: 'cover', border: '2px solid #ffffff' }} />
+              ) : (
+                <div style={{ width: '74px', height: '74px', borderRadius: '50%', backgroundColor: '#2563eb', color: '#ffffff', fontSize: '22px', fontWeight: 700, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                  {hiredService.name.split(' ').map(n => n[0]).join('').substring(0, 2).toUpperCase()}
+                </div>
+              )}
+            </div>
+
+            <h3 style={{ fontSize: '18px', fontWeight: 700, color: '#0f172a', margin: '0 0 8px 0' }}>
+              Request Sent!
+            </h3>
+            <p style={{ fontSize: '13px', color: '#64748b', margin: '0 0 20px 0', lineHeight: 1.5 }}>
+              Waiting for <strong>{hiredService.name}</strong> ({hiredService.trade}) to accept your hire request...
+            </p>
+
+            <button
+              type="button"
+              onClick={() => {
+                playClickSound();
+                handleOpenCancelModal();
+              }}
+              style={{ width: '100%', padding: '11px', backgroundColor: '#fef2f2', color: '#dc2626', border: '1px solid #fecaca', borderRadius: '12px', fontSize: '13px', fontWeight: 700, cursor: 'pointer' }}
+            >
+              Cancel Request
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* INCOMING HIRE REQUEST MODAL (Shown to Service Provider) */}
+      {incomingHireRequest && (
+        <div style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(0,0,0,0.65)', backdropFilter: 'blur(8px)', zIndex: 2950, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px', boxSizing: 'border-box' }}>
+          <div style={{ backgroundColor: '#ffffff', borderRadius: '24px', width: '100%', maxWidth: '400px', padding: '28px 24px', textAlign: 'center', boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.35)', animation: 'bounceIn 0.45s cubic-bezier(0.175, 0.885, 0.32, 1.275)', boxSizing: 'border-box' }}>
+            {incomingHireRequest.clientSelfieUrl ? (
+              <img src={incomingHireRequest.clientSelfieUrl} alt="Client" style={{ width: '76px', height: '76px', borderRadius: '50%', objectFit: 'cover', border: '3px solid #2563eb', margin: '0 auto 14px auto', boxShadow: '0 8px 20px rgba(37, 99, 235, 0.3)' }} />
+            ) : (
+              <div style={{ width: '76px', height: '76px', borderRadius: '50%', backgroundColor: '#eff6ff', color: '#2563eb', display: 'flex', alignItems: 'center', justifyContent: 'center', margin: '0 auto 14px auto' }}>
+                <Briefcase style={{ width: '32px', height: '32px' }} />
+              </div>
+            )}
+
+            <span style={{ display: 'inline-block', backgroundColor: '#dbeafe', color: '#1d4ed8', fontSize: '11px', fontWeight: 700, padding: '3px 10px', borderRadius: '9999px', marginBottom: '8px' }}>
+              New GiG Hire Request
+            </span>
+            <h3 style={{ fontSize: '19px', fontWeight: 700, color: '#0f172a', margin: '0 0 6px 0' }}>
+              {incomingHireRequest.clientName} wants to hire you!
+            </h3>
+            <p style={{ fontSize: '13px', color: '#64748b', margin: '0 0 18px 0' }}>
+              Accept to open GiGs road navigation to the user's destination.
+            </p>
+
+            <div style={{ backgroundColor: '#f8fafc', borderRadius: '14px', padding: '12px 14px', border: '1px solid #e2e8f0', textAlign: 'left', marginBottom: '20px', fontSize: '12px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', gap: '8px' }}>
+                <span style={{ color: '#64748b' }}>Service:</span>
+                <span style={{ fontWeight: 700, color: '#0f172a' }}>{incomingHireRequest.serviceTrade || incomingHireRequest.serviceName}</span>
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', gap: '8px' }}>
+                <span style={{ color: '#64748b' }}>Destination:</span>
+                <span style={{ fontWeight: 600, color: '#2563eb', textAlign: 'right' }}>{incomingHireRequest.destination}</span>
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', gap: '10px' }}>
+              <button
+                type="button"
+                onClick={() => {
+                  playClickSound();
+                  handleDeclineRequest(incomingHireRequest);
+                }}
+                style={{ flex: 1, padding: '12px', backgroundColor: '#f1f5f9', color: '#475569', border: '1px solid #cbd5e1', borderRadius: '12px', fontSize: '13px', fontWeight: 700, cursor: 'pointer' }}
+              >
+                Decline
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  playClickSound();
+                  handleServiceAcceptRequest(incomingHireRequest);
+                }}
+                style={{ flex: 1.4, padding: '12px', backgroundColor: '#059669', color: '#ffffff', border: 'none', borderRadius: '12px', fontSize: '13px', fontWeight: 700, cursor: 'pointer', boxShadow: '0 4px 12px rgba(5, 150, 105, 0.35)' }}
+              >
+                Accept & Navigate
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* CANCEL NAVIGATION MODAL WITH REASON SUGGESTIONS */}
+      {cancelModalOpen && (
+        <div style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(0,0,0,0.6)', backdropFilter: 'blur(8px)', zIndex: 2980, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px', boxSizing: 'border-box' }}>
+          <div style={{ backgroundColor: '#ffffff', borderRadius: '24px', width: '100%', maxWidth: '420px', padding: '24px', boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.3)', boxSizing: 'border-box' }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '12px' }}>
+              <h3 style={{ fontSize: '18px', fontWeight: 700, color: '#0f172a', margin: 0, display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <AlertCircle style={{ width: '20px', height: '20px', color: '#dc2626' }} /> Cancel Navigation
+              </h3>
+              <button
+                type="button"
+                onClick={() => {
+                  playClickSound();
+                  setCancelModalOpen(false);
+                }}
+                style={{ background: 'none', border: 'none', cursor: 'pointer', padding: '4px', color: '#64748b' }}
+              >
+                <X style={{ width: '20px', height: '20px' }} />
+              </button>
+            </div>
+
+            <p style={{ fontSize: '12px', color: '#64748b', margin: '0 0 14px 0', lineHeight: 1.5 }}>
+              You must provide a reason so the other party is notified. Select a suggestion or write your own:
+            </p>
+
+            {/* Reason Suggestions */}
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', marginBottom: '14px' }}>
+              {(activeHireRequest?.clientId === (currentUid || auth.currentUser?.uid) ? CLIENT_CANCEL_SUGGESTIONS : SERVICE_CANCEL_SUGGESTIONS).map((reason) => {
+                const isSelected = selectedCancelReason === reason && !customCancelReason.trim();
+                return (
+                  <button
+                    key={reason}
+                    type="button"
+                    onClick={() => {
+                      playClickSound();
+                      setSelectedCancelReason(reason);
+                      setCustomCancelReason('');
+                    }}
+                    style={{
+                      textAlign: 'left',
+                      padding: '10px 12px',
+                      borderRadius: '12px',
+                      border: isSelected ? '2px solid #dc2626' : '1px solid #e2e8f0',
+                      backgroundColor: isSelected ? '#fef2f2' : '#f8fafc',
+                      color: isSelected ? '#b91c1c' : '#1e293b',
+                      fontSize: '12px',
+                      fontWeight: isSelected ? 700 : 500,
+                      cursor: 'pointer',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between'
+                    }}
+                  >
+                    <span>{reason}</span>
+                    {isSelected && <Check style={{ width: '14px', height: '14px', color: '#dc2626' }} />}
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Custom Reason Input */}
+            <div style={{ marginBottom: '18px' }}>
+              <label style={{ display: 'block', fontSize: '11px', fontWeight: 600, color: '#475569', marginBottom: '4px' }}>Or write a custom reason</label>
+              <input
+                type="text"
+                value={customCancelReason}
+                onChange={(e) => setCustomCancelReason(e.target.value)}
+                placeholder="Type reason here..."
+                style={{ width: '100%', padding: '10px 12px', borderRadius: '10px', border: '1px solid #cbd5e1', fontSize: '13px', backgroundColor: '#f8fafc', color: '#0f172a', outline: 'none', boxSizing: 'border-box' }}
+              />
+            </div>
+
+            <div style={{ display: 'flex', gap: '10px' }}>
+              <button
+                type="button"
+                onClick={() => {
+                  playClickSound();
+                  setCancelModalOpen(false);
+                }}
+                style={{ flex: 1, padding: '11px', backgroundColor: '#f1f5f9', color: '#475569', border: '1px solid #cbd5e1', borderRadius: '12px', fontSize: '13px', fontWeight: 700, cursor: 'pointer' }}
+              >
+                Keep Active
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  playClickSound();
+                  handleConfirmCancelNavigation();
+                }}
+                style={{ flex: 1, padding: '11px', backgroundColor: '#dc2626', color: '#ffffff', border: 'none', borderRadius: '12px', fontSize: '13px', fontWeight: 700, cursor: 'pointer', boxShadow: '0 4px 12px rgba(220, 38, 38, 0.3)' }}
+              >
+                Confirm Cancel
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* CANCELLATION REASON NOTIFICATION ALERT MODAL */}
+      {cancellationAlert && (
+        <div style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(0,0,0,0.6)', backdropFilter: 'blur(8px)', zIndex: 3050, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px', boxSizing: 'border-box' }}>
+          <div style={{ backgroundColor: '#ffffff', borderRadius: '24px', width: '100%', maxWidth: '380px', padding: '28px 24px', textAlign: 'center', boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.3)', animation: 'bounceIn 0.4s ease-out', boxSizing: 'border-box' }}>
+            <div style={{ width: '60px', height: '60px', borderRadius: '50%', backgroundColor: '#fee2e2', color: '#dc2626', display: 'flex', alignItems: 'center', justifyContent: 'center', margin: '0 auto 14px auto' }}>
+              <AlertCircle style={{ width: '32px', height: '32px' }} />
+            </div>
+            <h3 style={{ fontSize: '18px', fontWeight: 700, color: '#0f172a', margin: '0 0 8px 0' }}>
+              Navigation Cancelled
+            </h3>
+            <p style={{ fontSize: '13px', color: '#64748b', margin: '0 0 14px 0' }}>
+              Cancelled by <strong>{cancellationAlert.cancelledBy}</strong>
+            </p>
+            <div style={{ backgroundColor: '#fef2f2', border: '1px solid #fecaca', borderRadius: '12px', padding: '12px', marginBottom: '20px', fontSize: '13px', color: '#991b1b', fontWeight: 600 }}>
+              Reason: "{cancellationAlert.reason}"
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                playClickSound();
+                setCancellationAlert(null);
+              }}
+              style={{ width: '100%', padding: '12px', backgroundColor: '#0f172a', color: '#ffffff', border: 'none', borderRadius: '12px', fontSize: '14px', fontWeight: 700, cursor: 'pointer' }}
+            >
+              OK
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* GIG COMPLETED & STAR RATING MODAL (USER ONLY) */}
+      {ratingModalOpen && activeHireRequest && (
+        <div style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(0,0,0,0.6)', backdropFilter: 'blur(8px)', zIndex: 2990, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px', boxSizing: 'border-box' }}>
+          <div style={{ backgroundColor: '#ffffff', borderRadius: '24px', width: '100%', maxWidth: '400px', padding: '28px 24px', textAlign: 'center', boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.3)', animation: 'bounceIn 0.4s ease-out', boxSizing: 'border-box' }}>
+            <div style={{ width: '64px', height: '64px', borderRadius: '50%', backgroundColor: '#fef3c7', color: '#d97706', display: 'flex', alignItems: 'center', justifyContent: 'center', margin: '0 auto 14px auto' }}>
+              <Star style={{ width: '32px', height: '32px', fill: '#f59e0b', color: '#f59e0b' }} />
+            </div>
+            <h3 style={{ fontSize: '19px', fontWeight: 700, color: '#0f172a', margin: '0 0 6px 0' }}>
+              GiG Completed! Rate Service
+            </h3>
+            <p style={{ fontSize: '13px', color: '#64748b', margin: '0 0 18px 0' }}>
+              How was your experience with <strong>{activeHireRequest.serviceName}</strong>? Your star rating will be shown in Seekers.
+            </p>
+
+            {/* Interactive 5-Star Selector */}
+            <div style={{ display: 'flex', justifyContent: 'center', gap: '10px', marginBottom: '10px' }}>
+              {[1, 2, 3, 4, 5].map((star) => {
+                const active = star <= (hoverRating || selectedRating);
+                return (
+                  <button
+                    key={star}
+                    type="button"
+                    onMouseEnter={() => setHoverRating(star)}
+                    onMouseLeave={() => setHoverRating(0)}
+                    onClick={() => {
+                      playClickSound();
+                      setSelectedRating(star);
+                    }}
+                    style={{ background: 'none', border: 'none', cursor: 'pointer', padding: '4px', transform: active ? 'scale(1.12)' : 'scale(1)', transition: 'transform 0.15s' }}
+                  >
+                    <Star style={{ width: '34px', height: '34px', fill: active ? '#f59e0b' : 'transparent', color: active ? '#f59e0b' : '#cbd5e1' }} />
+                  </button>
+                );
+              })}
+            </div>
+            <div style={{ fontSize: '12px', fontWeight: 700, color: '#b45309', marginBottom: '16px' }}>
+              {selectedRating} / 5 Stars
+            </div>
+
+            <textarea
+              value={ratingFeedback}
+              onChange={(e) => setRatingFeedback(e.target.value)}
+              placeholder="Share a quick comment (optional)..."
+              rows={2}
+              style={{ width: '100%', padding: '10px 12px', borderRadius: '12px', border: '1px solid #cbd5e1', fontSize: '13px', backgroundColor: '#f8fafc', color: '#0f172a', outline: 'none', boxSizing: 'border-box', marginBottom: '18px', resize: 'none' }}
+            />
+
+            <div style={{ display: 'flex', gap: '10px' }}>
+              <button
+                type="button"
+                onClick={() => {
+                  playClickSound();
+                  setRatingModalOpen(false);
+                }}
+                style={{ flex: 1, padding: '12px', backgroundColor: '#f1f5f9', color: '#475569', border: '1px solid #cbd5e1', borderRadius: '12px', fontSize: '13px', fontWeight: 700, cursor: 'pointer' }}
+              >
+                Back
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  playClickSound();
+                  handleCompleteGigAndRate();
+                }}
+                style={{ flex: 1.5, padding: '12px', backgroundColor: '#059669', color: '#ffffff', border: 'none', borderRadius: '12px', fontSize: '13px', fontWeight: 700, cursor: 'pointer', boxShadow: '0 4px 14px rgba(5, 150, 105, 0.35)' }}
+              >
+                Submit Rating
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* THANK USER POP-UP ANIMATION MODAL */}
+      {thankUserModalOpen && thankUserData && (
+        <div style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(0,0,0,0.6)', backdropFilter: 'blur(8px)', zIndex: 3100, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px', boxSizing: 'border-box' }}>
+          <div style={{ backgroundColor: '#ffffff', borderRadius: '24px', width: '100%', maxWidth: '380px', padding: '32px 24px', textAlign: 'center', boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.35)', animation: 'bounceIn 0.5s cubic-bezier(0.175, 0.885, 0.32, 1.275)', boxSizing: 'border-box' }}>
+            <div style={{ width: '70px', height: '70px', borderRadius: '50%', backgroundColor: '#d1fae5', color: '#059669', display: 'flex', alignItems: 'center', justifyContent: 'center', margin: '0 auto 16px auto' }}>
+              <ThumbsUp style={{ width: '34px', height: '34px' }} />
+            </div>
+
+            <div style={{ display: 'flex', justifyContent: 'center', gap: '4px', marginBottom: '12px' }}>
+              {[1, 2, 3, 4, 5].map((s) => (
+                <Star
+                  key={s}
+                  style={{
+                    width: '22px',
+                    height: '22px',
+                    fill: s <= thankUserData.rating ? '#f59e0b' : 'transparent',
+                    color: s <= thankUserData.rating ? '#f59e0b' : '#cbd5e1',
+                    animation: s <= thankUserData.rating ? `starPop 0.45s ease-out ${s * 0.08}s both` : 'none'
+                  }}
+                />
+              ))}
+            </div>
+
+            <h3 style={{ fontSize: '20px', fontWeight: 700, color: '#0f172a', margin: '0 0 8px 0', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px' }}>
+              Thank You! <Sparkles style={{ width: '20px', height: '20px', color: '#f59e0b' }} />
+            </h3>
+            <p style={{ fontSize: '14px', color: '#475569', margin: '0 0 24px 0', lineHeight: 1.5 }}>
+              Thank you for using <strong>{thankUserData.serviceName}</strong> and rating their service {thankUserData.rating} out of 5 stars! Your rating is now live in Seekers.
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                playClickSound();
+                setThankUserModalOpen(false);
+                setThankUserData(null);
+                setActiveTab('seekers');
+              }}
+              style={{ width: '100%', padding: '12px', backgroundColor: '#0f172a', color: '#ffffff', border: 'none', borderRadius: '12px', fontSize: '14px', fontWeight: 700, cursor: 'pointer' }}
+            >
+              Done
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* SERVICE PROVIDER CONGRATULATIONS POP-UP ANIMATION MODAL */}
+      {serviceCongratModalOpen && serviceCongratData && (
+        <div style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(0,0,0,0.65)', backdropFilter: 'blur(8px)', zIndex: 3150, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px', boxSizing: 'border-box' }}>
+          <div style={{ backgroundColor: '#ffffff', borderRadius: '24px', width: '100%', maxWidth: '390px', padding: '32px 24px', textAlign: 'center', boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.35)', animation: 'bounceIn 0.55s cubic-bezier(0.175, 0.885, 0.32, 1.275)', boxSizing: 'border-box' }}>
+            <div style={{ width: '74px', height: '74px', borderRadius: '50%', backgroundColor: '#fef3c7', color: '#d97706', display: 'flex', alignItems: 'center', justifyContent: 'center', margin: '0 auto 14px auto', boxShadow: '0 8px 24px rgba(245, 158, 11, 0.3)' }}>
+              <Trophy style={{ width: '38px', height: '38px' }} />
+            </div>
+
+            <div style={{ display: 'flex', justifyContent: 'center', gap: '4px', marginBottom: '12px' }}>
+              {[1, 2, 3, 4, 5].map((s) => (
+                <Star
+                  key={s}
+                  style={{
+                    width: '24px',
+                    height: '24px',
+                    fill: s <= serviceCongratData.rating ? '#f59e0b' : 'transparent',
+                    color: s <= serviceCongratData.rating ? '#f59e0b' : '#cbd5e1',
+                    animation: s <= serviceCongratData.rating ? `starPop 0.45s ease-out ${s * 0.08}s both` : 'none'
+                  }}
+                />
+              ))}
+            </div>
+
+            <h3 style={{ fontSize: '21px', fontWeight: 800, color: '#0f172a', margin: '0 0 8px 0', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px' }}>
+              Congratulations! <Award style={{ width: '22px', height: '22px', color: '#f59e0b' }} />
+            </h3>
+            <p style={{ fontSize: '14px', color: '#475569', margin: '0 0 14px 0', lineHeight: 1.5 }}>
+              You completed a GiG for <strong>{serviceCongratData.clientName}</strong> and received a <strong>{serviceCongratData.rating}-star rating</strong>! It is now visible on your service in Seekers.
+            </p>
+            {serviceCongratData.comment && (
+              <div style={{ backgroundColor: '#fffbeb', border: '1px solid #fde68a', borderRadius: '12px', padding: '10px 12px', marginBottom: '18px', fontSize: '12px', color: '#78350f', fontStyle: 'italic' }}>
+                "{serviceCongratData.comment}"
+              </div>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                playClickSound();
+                setServiceCongratModalOpen(false);
+                setServiceCongratData(null);
+              }}
+              style={{ width: '100%', padding: '12px', backgroundColor: '#2563eb', color: '#ffffff', border: 'none', borderRadius: '12px', fontSize: '14px', fontWeight: 700, cursor: 'pointer', boxShadow: '0 4px 14px rgba(37, 99, 235, 0.35)' }}
+            >
+              Awesome!
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* MARKET ITEM FULL BOARD MODAL */}
+      {selectedMarketListing && (() => {
+        const boardItem = marketListings.find(m => m.id === selectedMarketListing.id) || selectedMarketListing;
+        const isOwner = Boolean(boardItem.userId && boardItem.userId === (currentUid || auth.currentUser?.uid));
+        const boardImages = boardItem.images || [];
+        return (
+          <div style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(0,0,0,0.55)', backdropFilter: 'blur(6px)', zIndex: 2550, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px', boxSizing: 'border-box' }}>
+            <div style={{ backgroundColor: '#ffffff', borderRadius: '24px', width: '100%', maxWidth: '470px', padding: '28px 24px', boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.28)', position: 'relative', textAlign: 'center', maxHeight: '90vh', overflowY: 'auto', boxSizing: 'border-box' }}>
+              <button
+                type="button"
+                onClick={() => {
+                  playClickSound();
+                  setSelectedMarketListing(null);
+                }}
+                style={{ position: 'absolute', top: '16px', right: '16px', background: 'none', border: 'none', cursor: 'pointer', padding: '4px', color: '#64748b' }}
+              >
+                <X style={{ width: '20px', height: '20px' }} />
+              </button>
+
+              {boardItem.providerLogo ? (
+                <img src={boardItem.providerLogo} alt="Poster" style={{ width: '72px', height: '72px', borderRadius: '50%', objectFit: 'cover', border: '3px solid #059669', margin: '0 auto 12px auto' }} />
+              ) : (
+                <div style={{ width: '72px', height: '72px', borderRadius: '50%', backgroundColor: '#059669', color: '#ffffff', display: 'flex', alignItems: 'center', justifyContent: 'center', margin: '0 auto 12px auto' }}>
+                  <ShoppingBag style={{ width: '32px', height: '32px' }} />
+                </div>
+              )}
+
+              <h3 style={{ fontSize: '20px', fontWeight: 700, color: '#0f172a', margin: '0 0 8px 0' }}>{boardItem.title}</h3>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px', marginBottom: '16px', flexWrap: 'wrap' }}>
+                <span style={{ backgroundColor: '#d1fae5', color: '#047857', fontSize: '11px', fontWeight: 700, padding: '3px 10px', borderRadius: '9999px', textTransform: 'uppercase' }}>
+                  Item for Sale
+                </span>
+                <span style={{ backgroundColor: '#f1f5f9', color: '#334155', fontSize: '12px', fontWeight: 600, padding: '3px 10px', borderRadius: '9999px' }}>
+                  {boardItem.category}
+                </span>
+                {boardItem.priceOrReward && (
+                  <span style={{ backgroundColor: '#fef3c7', color: '#b45309', fontSize: '12px', fontWeight: 800, padding: '3px 10px', borderRadius: '9999px' }}>
+                    {formatPriceWithCurrencySymbol(boardItem.priceOrReward, activeCurrency, boardItem.currencyCode)}
+                  </span>
+                )}
+              </div>
+
+              {/* Interactive Item Photo Slideshow */}
+              {boardImages.length > 0 && (() => {
+                const safeIdx = boardSlideIndex % boardImages.length;
+                const boardPriceText = boardItem.priceOrReward
+                  ? formatPriceWithCurrencySymbol(boardItem.priceOrReward, activeCurrency, boardItem.currencyCode)
+                  : undefined;
+                return (
+                  <div style={{ marginBottom: '14px' }}>
+                    <div style={{ position: 'relative', width: '100%', height: '220px', borderRadius: '14px', overflow: 'hidden', border: '1px solid #e2e8f0', backgroundColor: '#f8fafc' }}>
+                      {boardImages.slice(0, 4).map((imgSrc, idx) => (
+                        <img
+                          key={idx}
+                          src={imgSrc}
+                          alt={`${boardItem.title} image ${idx + 1}`}
+                          onClick={() => {
+                            playClickSound();
+                            openFullScreenItemImages(boardImages.slice(0, 4), safeIdx, boardItem.title, boardPriceText);
+                          }}
+                          style={{
+                            position: 'absolute',
+                            inset: 0,
+                            width: '100%',
+                            height: '100%',
+                            objectFit: 'cover',
+                            opacity: idx === safeIdx ? 1 : 0,
+                            transition: 'opacity 0.4s ease',
+                            cursor: 'zoom-in',
+                            pointerEvents: idx === safeIdx ? 'auto' : 'none'
+                          }}
+                        />
+                      ))}
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          playClickSound();
+                          openFullScreenItemImages(boardImages.slice(0, 4), safeIdx, boardItem.title, boardPriceText);
+                        }}
+                        style={{ position: 'absolute', top: '8px', right: '8px', width: '30px', height: '30px', borderRadius: '8px', backgroundColor: 'rgba(15, 23, 42, 0.7)', color: '#ffffff', border: 'none', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', zIndex: 2 }}
+                        title="View Full Screen"
+                        aria-label="View item image full screen"
+                      >
+                        <Maximize2 style={{ width: '15px', height: '15px' }} />
+                      </button>
+
+                      {boardImages.length > 1 && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              playClickSound();
+                              setBoardSlideIndex((safeIdx - 1 + boardImages.length) % boardImages.length);
+                            }}
+                            style={{ position: 'absolute', left: '8px', top: '50%', transform: 'translateY(-50%)', width: '32px', height: '32px', borderRadius: '50%', backgroundColor: 'rgba(15, 23, 42, 0.68)', color: '#ffffff', border: 'none', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', zIndex: 2 }}
+                            aria-label="Previous image"
+                          >
+                            <ChevronLeft style={{ width: '18px', height: '18px' }} />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              playClickSound();
+                              setBoardSlideIndex((safeIdx + 1) % boardImages.length);
+                            }}
+                            style={{ position: 'absolute', right: '8px', top: '50%', transform: 'translateY(-50%)', width: '32px', height: '32px', borderRadius: '50%', backgroundColor: 'rgba(15, 23, 42, 0.68)', color: '#ffffff', border: 'none', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', zIndex: 2 }}
+                            aria-label="Next image"
+                          >
+                            <ChevronRight style={{ width: '18px', height: '18px' }} />
+                          </button>
+                          <div style={{ position: 'absolute', bottom: '8px', right: '8px', backgroundColor: 'rgba(15, 23, 42, 0.72)', color: '#ffffff', fontSize: '11px', fontWeight: 700, padding: '2px 8px', borderRadius: '9999px', zIndex: 2 }}>
+                            {safeIdx + 1} / {boardImages.length}
+                          </div>
+                        </>
+                      )}
+                    </div>
+
+                    {boardImages.length > 1 && (
+                      <div style={{ display: 'flex', justifyContent: 'center', gap: '8px', marginTop: '8px' }}>
+                        {boardImages.slice(0, 4).map((thumbSrc, idx) => (
+                          <img
+                            key={idx}
+                            src={thumbSrc}
+                            alt={`Slide thumbnail ${idx + 1}`}
+                            onClick={() => {
+                              playClickSound();
+                              setBoardSlideIndex(idx);
+                            }}
+                            style={{
+                              width: '50px',
+                              height: '40px',
+                              objectFit: 'cover',
+                              borderRadius: '8px',
+                              border: idx === safeIdx ? '2.5px solid #059669' : '1px solid #cbd5e1',
+                              opacity: idx === safeIdx ? 1 : 0.6,
+                              cursor: 'pointer'
+                            }}
+                          />
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+
+              <div style={{ backgroundColor: '#f8fafc', borderRadius: '14px', padding: '12px 14px', border: '1px solid #e2e8f0', textAlign: 'left', marginBottom: '12px' }}>
+                <div style={{ fontSize: '11px', fontWeight: 700, color: '#64748b', marginBottom: '4px', textTransform: 'uppercase' }}>Details</div>
+                <p style={{ fontSize: '13px', color: '#1e293b', margin: 0, lineHeight: 1.5 }}>{boardItem.description}</p>
+              </div>
+
+              <div style={{ backgroundColor: '#f8fafc', borderRadius: '16px', padding: '14px', border: '1px solid #e2e8f0', textAlign: 'left', display: 'flex', flexDirection: 'column', gap: '8px', marginBottom: '16px', fontSize: '13px' }}>
+                {boardItem.providerName && (
+                  <div style={{ display: 'flex', justifyContent: 'space-between', gap: '10px' }}>
+                    <span style={{ color: '#64748b' }}>Seller:</span>
+                    <span style={{ fontWeight: 600, color: '#0f172a' }}>{boardItem.providerName}</span>
+                  </div>
+                )}
+                <div style={{ display: 'flex', justifyContent: 'space-between', gap: '10px' }}>
+                  <span style={{ color: '#64748b' }}>Location:</span>
+                  <span style={{ fontWeight: 600, color: '#0f172a', textAlign: 'right' }}>{boardItem.location}</span>
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', gap: '10px' }}>
+                  <span style={{ color: '#64748b' }}>Contact:</span>
+                  <span style={{ fontWeight: 700, color: '#059669' }}>{boardItem.contact}</span>
+                </div>
+              </div>
+
+              {!isOwner && (
+                <div style={{ display: 'flex', gap: '8px', marginBottom: '10px' }}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      playClickSound();
+                      handleOpenMarketActionModal(boardItem, 'viewing');
+                    }}
+                    style={{ flex: 1, padding: '11px', backgroundColor: '#eff6ff', color: '#2563eb', border: '1px solid #bfdbfe', borderRadius: '12px', fontSize: '13px', fontWeight: 700, cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px' }}
+                  >
+                    <Calendar style={{ width: '16px', height: '16px' }} /> Arrange Viewing
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      playClickSound();
+                      handleOpenMarketActionModal(boardItem, 'buy');
+                    }}
+                    style={{ flex: 1, padding: '11px', backgroundColor: '#059669', color: '#ffffff', border: 'none', borderRadius: '12px', fontSize: '13px', fontWeight: 700, cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px', boxShadow: '0 4px 12px rgba(5, 150, 105, 0.3)' }}
+                  >
+                    <ShoppingBag style={{ width: '16px', height: '16px' }} /> Buy Item
+                  </button>
+                </div>
+              )}
+
+              <button
+                type="button"
+                onClick={() => {
+                  playClickSound();
+                  handleViewListingOnMap(boardItem);
+                }}
+                style={{ width: '100%', padding: '11px', backgroundColor: '#ecfdf5', color: '#047857', border: '1px solid #a7f3d0', borderRadius: '12px', fontSize: '14px', fontWeight: 700, cursor: 'pointer', marginBottom: '10px', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px' }}
+              >
+                <MapPin style={{ width: '16px', height: '16px' }} /> View Listing Slideshow on Map
+              </button>
+
+              {isOwner && (
+                <div style={{ display: 'flex', gap: '8px', marginBottom: '10px' }}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      playClickSound();
+                      handleOpenEditMarketListing(boardItem);
+                    }}
+                    style={{ flex: 1, padding: '10px', backgroundColor: '#eff6ff', color: '#2563eb', border: '1px solid #bfdbfe', borderRadius: '10px', fontSize: '13px', fontWeight: 700, cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px' }}
+                  >
+                    <Edit3 style={{ width: '14px', height: '14px' }} /> Edit Listing
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      playClickSound();
+                      setMarketListingToDelete(boardItem);
+                    }}
+                    style={{ flex: 1, padding: '10px', backgroundColor: '#fef2f2', color: '#dc2626', border: '1px solid #fecaca', borderRadius: '10px', fontSize: '13px', fontWeight: 700, cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px' }}
+                  >
+                    <Trash2 style={{ width: '14px', height: '14px' }} /> Delete
+                  </button>
+                </div>
+              )}
+
+              <button
+                type="button"
+                onClick={() => {
+                  playClickSound();
+                  setSelectedMarketListing(null);
+                }}
+                style={{ width: '100%', padding: '12px', backgroundColor: '#0f172a', color: '#ffffff', border: 'none', borderRadius: '12px', fontSize: '14px', fontWeight: 700, cursor: 'pointer' }}
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* ARRANGE VIEWING / BUY ITEM REQUEST MODAL */}
+      {marketRequestModal && (
+        <div style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(15, 23, 42, 0.65)', backdropFilter: 'blur(7px)', zIndex: 2880, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px', boxSizing: 'border-box' }}>
+          <div style={{ backgroundColor: '#ffffff', borderRadius: '24px', width: '100%', maxWidth: '430px', padding: '24px', boxShadow: '0 25px 50px -12px rgba(0,0,0,0.3)', animation: 'bounceIn 0.4s ease-out', boxSizing: 'border-box', position: 'relative' }}>
+            <button
+              type="button"
+              onClick={() => {
+                playClickSound();
+                setMarketRequestModal(null);
+              }}
+              style={{ position: 'absolute', top: '16px', right: '16px', background: 'none', border: 'none', cursor: 'pointer', color: '#64748b' }}
+            >
+              <X style={{ width: '20px', height: '20px' }} />
+            </button>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: '12px', marginBottom: '16px' }}>
+              <div style={{ width: '48px', height: '48px', borderRadius: '14px', backgroundColor: marketRequestModal.mode === 'viewing' ? '#dbeafe' : '#d1fae5', color: marketRequestModal.mode === 'viewing' ? '#2563eb' : '#059669', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
+                {marketRequestModal.mode === 'viewing' ? <Calendar style={{ width: '24px', height: '24px' }} /> : <ShoppingBag style={{ width: '24px', height: '24px' }} />}
+              </div>
+              <div style={{ minWidth: 0, flex: 1 }}>
+                <h3 style={{ fontSize: '17px', fontWeight: 800, color: '#0f172a', margin: 0 }}>
+                  {marketRequestModal.mode === 'viewing' ? 'Arrange Item Viewing' : 'Request to Buy Item'}
+                </h3>
+                <p style={{ fontSize: '12px', color: '#64748b', margin: '2px 0 0 0', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {marketRequestModal.item.title}
+                  {marketRequestModal.item.priceOrReward ? ` • ${formatPriceWithCurrencySymbol(marketRequestModal.item.priceOrReward, activeCurrency, marketRequestModal.item.currencyCode)}` : ''}
+                </p>
+              </div>
+            </div>
+
+            <form onSubmit={handleSubmitMarketRequest} style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+              {marketRequestModal.mode === 'viewing' && (
+                <div>
+                  <label style={{ display: 'block', fontSize: '12px', fontWeight: 600, color: '#475569', marginBottom: '6px' }}>Preferred Viewing Day &amp; Time</label>
+                  <input
+                    type="text"
+                    required
+                    maxLength={128}
+                    value={marketReqPreferredTime}
+                    onChange={(e) => setMarketReqPreferredTime(e.target.value)}
+                    placeholder="e.g. Today at 4:00 PM or Saturday morning"
+                    style={{ width: '100%', padding: '10px 14px', borderRadius: '12px', border: '1px solid #cbd5e1', fontSize: '13px', backgroundColor: '#f8fafc', color: '#0f172a', outline: 'none', boxSizing: 'border-box' }}
+                  />
+                </div>
+              )}
+
+              <div>
+                <label style={{ display: 'block', fontSize: '12px', fontWeight: 600, color: '#475569', marginBottom: '6px' }}>
+                  Message to {marketRequestModal.item.providerName || 'Item Owner'} {marketRequestModal.mode === 'buy' ? '(Pickup / Offer Details)' : '(Optional)'}
+                </label>
+                <textarea
+                  rows={3}
+                  maxLength={500}
+                  value={marketReqMessage}
+                  onChange={(e) => setMarketReqMessage(e.target.value)}
+                  placeholder={marketRequestModal.mode === 'viewing'
+                    ? 'Ask about condition, exact meetup spot, or viewing availability...'
+                    : 'Confirm purchase, pickup/delivery arrangement, or payment readiness...'}
+                  style={{ width: '100%', padding: '10px 14px', borderRadius: '12px', border: '1px solid #cbd5e1', fontSize: '13px', backgroundColor: '#f8fafc', color: '#0f172a', outline: 'none', boxSizing: 'border-box', resize: 'vertical', fontFamily: 'inherit' }}
+                />
+              </div>
+
+              <div style={{ backgroundColor: '#f8fafc', borderRadius: '12px', padding: '10px 12px', border: '1px solid #e2e8f0', fontSize: '11px', color: '#475569', lineHeight: 1.45 }}>
+                Your verified profile ({userProfile.name} {userProfile.surname}) will be shared with the item owner so they can review your profile and accept or reject your request.
+              </div>
+
+              <div style={{ display: 'flex', gap: '10px' }}>
+                <button
+                  type="button"
+                  disabled={isSendingMarketRequest}
+                  onClick={() => {
+                    playClickSound();
+                    setMarketRequestModal(null);
+                  }}
+                  style={{ flex: 1, padding: '11px', backgroundColor: '#f1f5f9', color: '#475569', border: '1px solid #cbd5e1', borderRadius: '12px', fontSize: '13px', fontWeight: 700, cursor: 'pointer' }}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSendingMarketRequest}
+                  style={{
+                    flex: 1.5,
+                    padding: '11px',
+                    backgroundColor: marketRequestModal.mode === 'viewing' ? '#2563eb' : '#059669',
+                    color: '#ffffff',
+                    border: 'none',
+                    borderRadius: '12px',
+                    fontSize: '13px',
+                    fontWeight: 700,
+                    cursor: 'pointer',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: '6px'
+                  }}
+                >
+                  {isSendingMarketRequest
+                    ? <Loader2 style={{ width: '16px', height: '16px', animation: 'spin 1s linear infinite' }} />
+                    : (marketRequestModal.mode === 'viewing' ? 'Send Viewing Request' : 'Send Buy Request')}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ITEM OWNER POP-UP ANIMATION MESSAGE REQUEST (ACCEPT / REJECT + VIEW USER PROFILE) */}
+      {activeOwnerMarketPopup && (
+        <div style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(15, 23, 42, 0.65)', backdropFilter: 'blur(8px)', zIndex: 3170, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px', boxSizing: 'border-box' }}>
+          <div style={{ backgroundColor: '#ffffff', borderRadius: '26px', width: '100%', maxWidth: '420px', padding: '26px 22px', textAlign: 'center', boxShadow: '0 25px 55px -12px rgba(0, 0, 0, 0.38)', border: activeOwnerMarketPopup.requestType === 'buy' ? '2px solid #a7f3d0' : '2px solid #bfdbfe', animation: 'bounceIn 0.52s cubic-bezier(0.175, 0.885, 0.32, 1.275)', boxSizing: 'border-box', position: 'relative', maxHeight: '90vh', overflowY: 'auto' }}>
+            <button
+              type="button"
+              onClick={() => {
+                playClickSound();
+                dismissedOwnerMarketPopupIdsRef.current.add(activeOwnerMarketPopup.id);
+                setActiveOwnerMarketPopup(null);
+              }}
+              style={{ position: 'absolute', top: '14px', right: '14px', background: 'none', border: 'none', cursor: 'pointer', color: '#64748b' }}
+              title="Minimize for later"
+            >
+              <X style={{ width: '20px', height: '20px' }} />
+            </button>
+
+            <div style={{ position: 'relative', width: '76px', height: '76px', margin: '0 auto 12px auto', animation: 'starPop 0.5s ease-out both' }}>
+              {activeOwnerMarketPopup.buyerSelfieUrl ? (
+                <img
+                  src={activeOwnerMarketPopup.buyerSelfieUrl}
+                  alt={activeOwnerMarketPopup.buyerName}
+                  style={{ width: '76px', height: '76px', borderRadius: '50%', objectFit: 'cover', border: `3px solid ${activeOwnerMarketPopup.requestType === 'buy' ? '#059669' : '#2563eb'}`, boxShadow: '0 8px 20px rgba(15,23,42,0.18)' }}
+                />
+              ) : (
+                <div style={{ width: '76px', height: '76px', borderRadius: '50%', backgroundColor: activeOwnerMarketPopup.requestType === 'buy' ? '#d1fae5' : '#dbeafe', color: activeOwnerMarketPopup.requestType === 'buy' ? '#059669' : '#2563eb', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '24px', fontWeight: 800 }}>
+                  {(activeOwnerMarketPopup.buyerName || 'U').slice(0, 2).toUpperCase()}
+                </div>
+              )}
+              <div style={{ position: 'absolute', bottom: '-2px', right: '-2px', width: '28px', height: '28px', borderRadius: '50%', backgroundColor: activeOwnerMarketPopup.requestType === 'buy' ? '#059669' : '#2563eb', color: '#ffffff', border: '2px solid #ffffff', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                {activeOwnerMarketPopup.requestType === 'buy' ? <ShoppingBag style={{ width: '14px', height: '14px' }} /> : <Calendar style={{ width: '14px', height: '14px' }} />}
+              </div>
+            </div>
+
+            <span style={{
+              display: 'inline-block',
+              backgroundColor: activeOwnerMarketPopup.requestType === 'buy' ? '#d1fae5' : '#dbeafe',
+              color: activeOwnerMarketPopup.requestType === 'buy' ? '#047857' : '#1d4ed8',
+              fontSize: '11px',
+              fontWeight: 800,
+              padding: '4px 12px',
+              borderRadius: '9999px',
+              letterSpacing: '0.04em',
+              marginBottom: '8px'
+            }}>
+              {activeOwnerMarketPopup.requestType === 'buy' ? 'NEW BUY REQUEST' : 'VIEWING ARRANGEMENT REQUEST'}
+            </span>
+
+            <h3 style={{ fontSize: '19px', fontWeight: 800, color: '#0f172a', margin: '0 0 4px 0' }}>
+              {activeOwnerMarketPopup.buyerName}
+            </h3>
+            <p style={{ fontSize: '12px', color: '#64748b', margin: '0 0 12px 0' }}>
+              wants to {activeOwnerMarketPopup.requestType === 'buy' ? 'buy' : 'arrange a viewing for'}{' '}
+              <strong style={{ color: '#0f172a' }}>{activeOwnerMarketPopup.listingTitle}</strong>
+              {activeOwnerMarketPopup.listingPrice ? ` (${activeOwnerMarketPopup.listingPrice})` : ''}
+            </p>
+
+            {/* View User Profile Button */}
+            <button
+              type="button"
+              onClick={() => {
+                playClickSound();
+                handleOpenBuyerProfile(activeOwnerMarketPopup);
+              }}
+              style={{
+                width: '100%',
+                padding: '9px 12px',
+                backgroundColor: '#f8fafc',
+                color: '#0f172a',
+                border: '1px solid #cbd5e1',
+                borderRadius: '12px',
+                fontSize: '12px',
+                fontWeight: 700,
+                cursor: 'pointer',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: '6px',
+                marginBottom: '12px'
+              }}
+            >
+              <UserIcon style={{ width: '14px', height: '14px', color: '#2563eb' }} /> View Buyer&apos;s Profile
+            </button>
+
+            <div style={{ backgroundColor: '#f8fafc', borderRadius: '14px', padding: '12px', border: '1px solid #e2e8f0', textAlign: 'left', display: 'flex', flexDirection: 'column', gap: '6px', marginBottom: '12px', fontSize: '12px' }}>
+              {activeOwnerMarketPopup.preferredTime && (
+                <div style={{ display: 'flex', justifyContent: 'space-between', gap: '8px' }}>
+                  <span style={{ color: '#64748b' }}>Preferred Time:</span>
+                  <span style={{ fontWeight: 700, color: '#2563eb', textAlign: 'right' }}>{activeOwnerMarketPopup.preferredTime}</span>
+                </div>
+              )}
+              {activeOwnerMarketPopup.buyerLocation && (
+                <div style={{ display: 'flex', justifyContent: 'space-between', gap: '8px' }}>
+                  <span style={{ color: '#64748b' }}>Buyer Location:</span>
+                  <span style={{ fontWeight: 600, color: '#0f172a', textAlign: 'right' }}>{activeOwnerMarketPopup.buyerLocation}</span>
+                </div>
+              )}
+              {activeOwnerMarketPopup.message && (
+                <div style={{ backgroundColor: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '10px', padding: '8px 10px', color: '#334155', fontStyle: 'italic', marginTop: '2px' }}>
+                  "{activeOwnerMarketPopup.message}"
+                </div>
+              )}
+            </div>
+
+            <div style={{ textAlign: 'left', marginBottom: '14px' }}>
+              <label style={{ display: 'block', fontSize: '11px', fontWeight: 600, color: '#475569', marginBottom: '4px' }}>
+                Reply / Pickup Note or Rejection Reason (Optional)
+              </label>
+              <input
+                type="text"
+                maxLength={500}
+                value={ownerPopupReplyInput}
+                onChange={(e) => setOwnerPopupReplyInput(e.target.value)}
+                placeholder="e.g. See you at 4 PM! or Item already sold..."
+                style={{ width: '100%', padding: '9px 12px', borderRadius: '10px', border: '1px solid #cbd5e1', fontSize: '12px', backgroundColor: '#f8fafc', color: '#0f172a', outline: 'none', boxSizing: 'border-box' }}
+              />
+            </div>
+
+            <div style={{ display: 'flex', gap: '10px' }}>
+              <button
+                type="button"
+                disabled={isRespondingMarketRequest}
+                onClick={() => {
+                  playClickSound();
+                  handleOwnerRespondMarketRequest(activeOwnerMarketPopup, 'rejected');
+                }}
+                style={{ flex: 1, padding: '12px', backgroundColor: '#fef2f2', color: '#dc2626', border: '1px solid #fecaca', borderRadius: '12px', fontSize: '13px', fontWeight: 700, cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '5px' }}
+              >
+                <XCircle style={{ width: '16px', height: '16px' }} /> Reject
+              </button>
+              <button
+                type="button"
+                disabled={isRespondingMarketRequest}
+                onClick={() => {
+                  playClickSound();
+                  handleOwnerRespondMarketRequest(activeOwnerMarketPopup, 'accepted');
+                }}
+                style={{ flex: 1.4, padding: '12px', backgroundColor: '#059669', color: '#ffffff', border: 'none', borderRadius: '12px', fontSize: '13px', fontWeight: 700, cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '5px', boxShadow: '0 4px 14px rgba(5, 150, 105, 0.35)' }}
+              >
+                {isRespondingMarketRequest
+                  ? <Loader2 style={{ width: '16px', height: '16px', animation: 'spin 1s linear infinite' }} />
+                  : <><CheckCircle2 style={{ width: '16px', height: '16px' }} /> Accept</>}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* BUYER NOTIFICATION POP-UP WHEN ITEM OWNER ACCEPTS OR REJECTS */}
+      {activeBuyerMarketAlert && (
+        <div style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(15, 23, 42, 0.65)', backdropFilter: 'blur(8px)', zIndex: 3185, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px', boxSizing: 'border-box' }}>
+          <div style={{ backgroundColor: '#ffffff', borderRadius: '24px', width: '100%', maxWidth: '390px', padding: '28px 24px', textAlign: 'center', boxShadow: '0 25px 50px -12px rgba(0,0,0,0.35)', animation: 'bounceIn 0.5s cubic-bezier(0.175, 0.885, 0.32, 1.275)', boxSizing: 'border-box' }}>
+            <div style={{
+              width: '68px',
+              height: '68px',
+              borderRadius: '50%',
+              backgroundColor: activeBuyerMarketAlert.status === 'accepted' ? '#d1fae5' : '#fee2e2',
+              color: activeBuyerMarketAlert.status === 'accepted' ? '#059669' : '#dc2626',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              margin: '0 auto 14px auto',
+              animation: 'starPop 0.45s ease-out both'
+            }}>
+              {activeBuyerMarketAlert.status === 'accepted' ? <CheckCircle2 style={{ width: '34px', height: '34px' }} /> : <XCircle style={{ width: '34px', height: '34px' }} />}
+            </div>
+            <h3 style={{ fontSize: '20px', fontWeight: 800, color: '#0f172a', margin: '0 0 8px 0' }}>
+              {activeBuyerMarketAlert.status === 'accepted'
+                ? (activeBuyerMarketAlert.requestType === 'viewing' ? 'Viewing Accepted!' : 'Purchase Request Accepted!')
+                : (activeBuyerMarketAlert.requestType === 'viewing' ? 'Viewing Request Declined' : 'Purchase Request Declined')}
+            </h3>
+            <p style={{ fontSize: '13px', color: '#475569', margin: '0 0 14px 0', lineHeight: 1.5 }}>
+              {activeBuyerMarketAlert.ownerName || 'The item owner'} has{' '}
+              <strong>{activeBuyerMarketAlert.status}</strong> your {activeBuyerMarketAlert.requestType === 'viewing' ? 'viewing arrangement' : 'buy'} request for{' '}
+              <strong>{activeBuyerMarketAlert.listingTitle}</strong>.
+            </p>
+            {activeBuyerMarketAlert.ownerReply && (
+              <div style={{ backgroundColor: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '12px', padding: '10px 12px', fontSize: '12px', color: '#0f172a', marginBottom: '16px', fontStyle: 'italic' }}>
+                "{activeBuyerMarketAlert.ownerReply}"
+              </div>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                playClickSound();
+                handleDismissBuyerMarketAlert(activeBuyerMarketAlert);
+              }}
+              style={{ width: '100%', padding: '12px', backgroundColor: activeBuyerMarketAlert.status === 'accepted' ? '#059669' : '#0f172a', color: '#ffffff', border: 'none', borderRadius: '12px', fontSize: '14px', fontWeight: 700, cursor: 'pointer' }}
+            >
+              Got It
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* MARKET REQUESTS INBOX MODAL (FOR OWNERS & BUYERS) */}
+      {marketRequestsDrawerOpen && (
+        <div style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(15, 23, 42, 0.6)', backdropFilter: 'blur(6px)', zIndex: 2850, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px', boxSizing: 'border-box' }}>
+          <div style={{ backgroundColor: '#ffffff', borderRadius: '24px', width: '100%', maxWidth: '480px', padding: '22px', boxShadow: '0 25px 50px -12px rgba(0,0,0,0.3)', maxHeight: '88vh', overflowY: 'auto', boxSizing: 'border-box', position: 'relative' }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '16px' }}>
+              <h3 style={{ fontSize: '17px', fontWeight: 800, color: '#0f172a', margin: 0, display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <Bell style={{ width: '18px', height: '18px', color: '#059669' }} /> Market Requests
+              </h3>
+              <button
+                type="button"
+                onClick={() => {
+                  playClickSound();
+                  setMarketRequestsDrawerOpen(false);
+                }}
+                style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#64748b' }}
+              >
+                <X style={{ width: '20px', height: '20px' }} />
+              </button>
+            </div>
+
+            {/* Incoming Requests for Items You Own */}
+            <div style={{ marginBottom: '18px' }}>
+              <div style={{ fontSize: '12px', fontWeight: 700, color: '#475569', marginBottom: '8px', textTransform: 'uppercase' }}>
+                Received Requests ({incomingMarketRequests.length})
+              </div>
+              {incomingMarketRequests.length === 0 ? (
+                <div style={{ padding: '14px', borderRadius: '12px', backgroundColor: '#f8fafc', fontSize: '12px', color: '#64748b', textAlign: 'center' }}>
+                  No viewing or buy requests received yet.
+                </div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                  {incomingMarketRequests.map((req) => (
+                    <div key={req.id} style={{ padding: '12px', borderRadius: '14px', backgroundColor: '#f8fafc', border: '1px solid #e2e8f0', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
+                          {req.buyerSelfieUrl ? (
+                            <img src={req.buyerSelfieUrl} alt={req.buyerName} style={{ width: '36px', height: '36px', borderRadius: '50%', objectFit: 'cover', flexShrink: 0 }} />
+                          ) : (
+                            <div style={{ width: '36px', height: '36px', borderRadius: '50%', backgroundColor: '#dbeafe', color: '#2563eb', display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 700, fontSize: '12px', flexShrink: 0 }}>
+                              {(req.buyerName || 'U').slice(0, 2).toUpperCase()}
+                            </div>
+                          )}
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ fontSize: '13px', fontWeight: 700, color: '#0f172a', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{req.buyerName}</div>
+                            <div style={{ fontSize: '11px', color: '#64748b' }}>{req.requestType === 'buy' ? 'Buy Request' : 'Viewing'} • {req.listingTitle}</div>
+                          </div>
+                        </div>
+                        <span style={{
+                          fontSize: '10px',
+                          fontWeight: 800,
+                          padding: '3px 8px',
+                          borderRadius: '9999px',
+                          textTransform: 'uppercase',
+                          backgroundColor: req.status === 'accepted' ? '#d1fae5' : req.status === 'rejected' ? '#fee2e2' : '#fef3c7',
+                          color: req.status === 'accepted' ? '#047857' : req.status === 'rejected' ? '#dc2626' : '#b45309',
+                          flexShrink: 0
+                        }}>
+                          {req.status}
+                        </span>
+                      </div>
+
+                      {req.preferredTime && (
+                        <div style={{ fontSize: '11px', color: '#2563eb', fontWeight: 600 }}>Preferred time: {req.preferredTime}</div>
+                      )}
+                      {req.message && (
+                        <div style={{ fontSize: '12px', color: '#334155', fontStyle: 'italic' }}>"{req.message}"</div>
+                      )}
+
+                      <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            playClickSound();
+                            handleOpenBuyerProfile(req);
+                          }}
+                          style={{ flex: 1, padding: '7px 8px', backgroundColor: '#ffffff', color: '#0f172a', border: '1px solid #cbd5e1', borderRadius: '8px', fontSize: '11px', fontWeight: 700, cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '4px' }}
+                        >
+                          <UserIcon style={{ width: '12px', height: '12px', color: '#2563eb' }} /> View Profile
+                        </button>
+                        {req.status === 'pending' && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                playClickSound();
+                                setMarketRequestsDrawerOpen(false);
+                                setOwnerPopupReplyInput('');
+                                setActiveOwnerMarketPopup(req);
+                              }}
+                              style={{ flex: 1, padding: '7px 8px', backgroundColor: '#059669', color: '#ffffff', border: 'none', borderRadius: '8px', fontSize: '11px', fontWeight: 700, cursor: 'pointer' }}
+                            >
+                              Respond
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Sent Requests by Current User */}
+            {sentMarketRequests.length > 0 && (
+              <div>
+                <div style={{ fontSize: '12px', fontWeight: 700, color: '#475569', marginBottom: '8px', textTransform: 'uppercase' }}>
+                  My Sent Requests ({sentMarketRequests.length})
+                </div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                  {sentMarketRequests.map((req) => (
+                    <div key={req.id} style={{ padding: '10px 12px', borderRadius: '12px', backgroundColor: '#f8fafc', border: '1px solid #e2e8f0', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontSize: '13px', fontWeight: 700, color: '#0f172a', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{req.listingTitle}</div>
+                        <div style={{ fontSize: '11px', color: '#64748b' }}>{req.requestType === 'buy' ? 'Buy Request' : 'Viewing'} {req.preferredTime ? `• ${req.preferredTime}` : ''}</div>
+                      </div>
+                      <span style={{
+                        fontSize: '10px',
+                        fontWeight: 800,
+                        padding: '3px 8px',
+                        borderRadius: '9999px',
+                        textTransform: 'uppercase',
+                        backgroundColor: req.status === 'accepted' ? '#d1fae5' : req.status === 'rejected' ? '#fee2e2' : '#fef3c7',
+                        color: req.status === 'accepted' ? '#047857' : req.status === 'rejected' ? '#dc2626' : '#b45309',
+                        flexShrink: 0
+                      }}>
+                        {req.status}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* ITEM OWNER VIEW BUYER'S PROFILE MODAL */}
+      {viewingBuyerProfile && (
+        <div style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(15, 23, 42, 0.72)', backdropFilter: 'blur(8px)', zIndex: 3250, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px', boxSizing: 'border-box' }}>
+          <div style={{ backgroundColor: '#ffffff', borderRadius: '24px', width: '100%', maxWidth: '400px', padding: '26px 22px', textAlign: 'center', boxShadow: '0 25px 50px -12px rgba(0,0,0,0.4)', position: 'relative', animation: 'bounceIn 0.38s ease-out', boxSizing: 'border-box' }}>
+            <button
+              type="button"
+              onClick={() => {
+                playClickSound();
+                setViewingBuyerProfile(null);
+              }}
+              style={{ position: 'absolute', top: '16px', right: '16px', background: 'none', border: 'none', cursor: 'pointer', color: '#64748b' }}
+            >
+              <X style={{ width: '20px', height: '20px' }} />
+            </button>
+
+            {viewingBuyerProfile.selfieUrl ? (
+              <img
+                src={viewingBuyerProfile.selfieUrl}
+                alt={viewingBuyerProfile.name}
+                style={{ width: '84px', height: '84px', borderRadius: '50%', objectFit: 'cover', border: '3px solid #2563eb', margin: '0 auto 12px auto', boxShadow: '0 8px 20px rgba(37, 99, 235, 0.25)' }}
+              />
+            ) : (
+              <div style={{ width: '84px', height: '84px', borderRadius: '50%', backgroundColor: '#2563eb', color: '#ffffff', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '26px', fontWeight: 800, margin: '0 auto 12px auto' }}>
+                {(viewingBuyerProfile.name || 'U').slice(0, 2).toUpperCase()}
+              </div>
+            )}
+
+            <h3 style={{ fontSize: '19px', fontWeight: 800, color: '#0f172a', margin: '0 0 6px 0' }}>
+              {viewingBuyerProfile.name}{viewingBuyerProfile.surname ? ` ${viewingBuyerProfile.surname}` : ''}
+            </h3>
+
+            {viewingBuyerProfile.isVerified && (
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', backgroundColor: '#d1fae5', color: '#047857', fontSize: '11px', fontWeight: 700, padding: '3px 10px', borderRadius: '9999px', marginBottom: '14px' }}>
+                <ShieldCheck style={{ width: '13px', height: '13px' }} /> Verified Member
+              </div>
+            )}
+
+            {isLoadingBuyerProfile && (
+              <div style={{ fontSize: '11px', color: '#64748b', marginBottom: '10px', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '5px' }}>
+                <Loader2 style={{ width: '13px', height: '13px', animation: 'spin 1s linear infinite' }} /> Loading latest profile...
+              </div>
+            )}
+
+            <div style={{ backgroundColor: '#f8fafc', borderRadius: '16px', padding: '14px', border: '1px solid #e2e8f0', textAlign: 'left', display: 'flex', flexDirection: 'column', gap: '9px', fontSize: '13px', marginBottom: '18px' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', gap: '10px' }}>
+                <span style={{ color: '#64748b' }}>Email:</span>
+                <span style={{ fontWeight: 600, color: '#0f172a', wordBreak: 'break-all', textAlign: 'right' }}>{viewingBuyerProfile.email}</span>
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', gap: '10px' }}>
+                <span style={{ color: '#64748b' }}>Contact:</span>
+                <span style={{ fontWeight: 700, color: '#059669', textAlign: 'right' }}>{viewingBuyerProfile.contact || 'Not provided'}</span>
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', gap: '10px' }}>
+                <span style={{ color: '#64748b' }}>Location:</span>
+                <span style={{ fontWeight: 600, color: '#0f172a', textAlign: 'right' }}>{viewingBuyerProfile.location || 'Not provided'}</span>
+              </div>
+              {viewingBuyerProfile.countryName && (
+                <div style={{ display: 'flex', justifyContent: 'space-between', gap: '10px' }}>
+                  <span style={{ color: '#64748b' }}>Country:</span>
+                  <span style={{ fontWeight: 600, color: '#0f172a', textAlign: 'right' }}>{viewingBuyerProfile.countryName}</span>
+                </div>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                playClickSound();
+                setViewingBuyerProfile(null);
+              }}
+              style={{ width: '100%', padding: '12px', backgroundColor: '#0f172a', color: '#ffffff', border: 'none', borderRadius: '12px', fontSize: '14px', fontWeight: 700, cursor: 'pointer' }}
+            >
+              Close Profile
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* MARKET ITEM LISTING CONGRATULATIONS POP-UP ANIMATION MODAL */}
+      {marketCongratModalOpen && marketCongratData && (
+        <div style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(0,0,0,0.65)', backdropFilter: 'blur(8px)', zIndex: 3180, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px', boxSizing: 'border-box' }}>
+          <div style={{ backgroundColor: '#ffffff', borderRadius: '24px', width: '100%', maxWidth: '400px', padding: '30px 24px', textAlign: 'center', boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.35)', animation: 'bounceIn 0.55s cubic-bezier(0.175, 0.885, 0.32, 1.275)', boxSizing: 'border-box' }}>
+            <div style={{ width: '74px', height: '74px', borderRadius: '50%', backgroundColor: '#d1fae5', color: '#059669', display: 'flex', alignItems: 'center', justifyContent: 'center', margin: '0 auto 14px auto', boxShadow: '0 8px 24px rgba(5, 150, 105, 0.3)', animation: 'starPop 0.55s ease-out both' }}>
+              <ShoppingBag style={{ width: '36px', height: '36px' }} />
+            </div>
+
+            {marketCongratData.images && marketCongratData.images.length > 0 && (
+              <div style={{ display: 'flex', justifyContent: 'center', gap: '6px', marginBottom: '14px' }}>
+                {marketCongratData.images.slice(0, 4).map((imgSrc, idx) => (
+                  <img
+                    key={idx}
+                    src={imgSrc}
+                    alt={`Uploaded item ${idx + 1}`}
+                    style={{ width: '54px', height: '54px', borderRadius: '10px', objectFit: 'cover', border: '2px solid #10b981', animation: `starPop 0.4s ease-out ${idx * 0.08}s both` }}
+                  />
+                ))}
+              </div>
+            )}
+
+            <h3 style={{ fontSize: '21px', fontWeight: 800, color: '#0f172a', margin: '0 0 8px 0', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px' }}>
+              Congratulations! <Sparkles style={{ width: '22px', height: '22px', color: '#f59e0b' }} />
+            </h3>
+            <p style={{ fontSize: '14px', color: '#475569', margin: '0 0 18px 0', lineHeight: 1.5 }}>
+              Your item <strong>{marketCongratData.title}</strong> is now live for sale in Market and pinned on the map at <strong>{marketCongratData.location}</strong>!
+            </p>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+              <button
+                type="button"
+                onClick={() => {
+                  playClickSound();
+                  handleViewListingOnMap(marketCongratData);
+                }}
+                style={{ width: '100%', padding: '12px', backgroundColor: '#059669', color: '#ffffff', border: 'none', borderRadius: '12px', fontSize: '14px', fontWeight: 700, cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px', boxShadow: '0 4px 14px rgba(5, 150, 105, 0.35)' }}
+              >
+                <MapPin style={{ width: '17px', height: '17px' }} /> View Listing on Map
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  playClickSound();
+                  setMarketCongratModalOpen(false);
+                  setMarketCongratData(null);
+                }}
+                style={{ width: '100%', padding: '11px', backgroundColor: '#f1f5f9', color: '#0f172a', border: '1px solid #cbd5e1', borderRadius: '12px', fontSize: '14px', fontWeight: 700, cursor: 'pointer' }}
+              >
+                Stay in Market
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* REFERRAL APPROVED CONGRATULATIONS POP-UP ANIMATION MODAL */}
+      {referralApprovedCongratModalOpen && referralApprovedCongratData && (
+        <div style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(15, 23, 42, 0.68)', backdropFilter: 'blur(8px)', zIndex: 3190, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px', boxSizing: 'border-box' }}>
+          <div style={{ backgroundColor: '#ffffff', borderRadius: '26px', width: '100%', maxWidth: '400px', padding: '32px 24px', textAlign: 'center', boxShadow: '0 25px 55px -12px rgba(5, 150, 105, 0.38)', border: '2px solid #a7f3d0', animation: 'bounceIn 0.55s cubic-bezier(0.175, 0.885, 0.32, 1.275)', boxSizing: 'border-box', position: 'relative' }}>
+            <div style={{ position: 'relative', width: '84px', height: '84px', margin: '0 auto 14px auto', animation: 'starPop 0.55s ease-out both' }}>
+              {referralApprovedCongratData.selfieUrl ? (
+                <img
+                  src={referralApprovedCongratData.selfieUrl}
+                  alt="Approved Profile"
+                  style={{ width: '84px', height: '84px', borderRadius: '50%', objectFit: 'cover', border: '3px solid #059669', boxShadow: '0 10px 24px rgba(5, 150, 105, 0.3)' }}
+                />
+              ) : (
+                <div style={{ width: '84px', height: '84px', borderRadius: '50%', backgroundColor: '#d1fae5', color: '#059669', display: 'flex', alignItems: 'center', justifyContent: 'center', border: '3px solid #059669' }}>
+                  <ShieldCheck style={{ width: '40px', height: '40px' }} />
+                </div>
+              )}
+              <div style={{ position: 'absolute', bottom: '-2px', right: '-2px', width: '30px', height: '30px', borderRadius: '50%', backgroundColor: '#059669', color: '#ffffff', border: '2.5px solid #ffffff', display: 'flex', alignItems: 'center', justifyContent: 'center', boxShadow: '0 3px 8px rgba(0,0,0,0.2)', animation: 'starPop 0.5s ease-out 0.18s both' }}>
+                <CheckCircle2 style={{ width: '17px', height: '17px' }} />
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', justifyContent: 'center', gap: '6px', marginBottom: '10px' }}>
+              {[0, 1, 2, 3, 4].map((idx) => (
+                <Sparkles
+                  key={idx}
+                  style={{
+                    width: idx === 2 ? '24px' : '18px',
+                    height: idx === 2 ? '24px' : '18px',
+                    color: idx % 2 === 0 ? '#f59e0b' : '#10b981',
+                    animation: `starPop 0.45s ease-out ${idx * 0.08}s both`
+                  }}
+                />
+              ))}
+            </div>
+
+            <span style={{ display: 'inline-block', backgroundColor: '#d1fae5', color: '#047857', fontSize: '11px', fontWeight: 800, padding: '4px 12px', borderRadius: '9999px', letterSpacing: '0.05em', marginBottom: '10px' }}>
+              REFERRAL APPROVED
+            </span>
+
+            <h3 style={{ fontSize: '22px', fontWeight: 800, color: '#0f172a', margin: '0 0 8px 0', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px' }}>
+              Congratulations! <Award style={{ width: '22px', height: '22px', color: '#f59e0b' }} />
+            </h3>
+            <p style={{ fontSize: '14px', color: '#475569', margin: '0 0 20px 0', lineHeight: 1.55 }}>
+              Great news{referralApprovedCongratData.referredName ? `, ${referralApprovedCongratData.referredName}` : ''}! Your referral verification has been <strong>approved</strong> and your account is now active.
+            </p>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+              <button
+                type="button"
+                onClick={() => {
+                  playClickSound();
+                  dismissReferralApprovedCongrat(false);
+                }}
+                style={{ width: '100%', padding: '12px', backgroundColor: '#059669', color: '#ffffff', border: 'none', borderRadius: '12px', fontSize: '14px', fontWeight: 700, cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px', boxShadow: '0 6px 16px rgba(5, 150, 105, 0.35)' }}
+              >
+                <CheckCircle2 style={{ width: '17px', height: '17px' }} /> Awesome, Let&apos;s Go!
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  playClickSound();
+                  dismissReferralApprovedCongrat(true);
+                }}
+                style={{ width: '100%', padding: '11px', backgroundColor: '#f1f5f9', color: '#0f172a', border: '1px solid #cbd5e1', borderRadius: '12px', fontSize: '13px', fontWeight: 700, cursor: 'pointer' }}
+              >
+                View My Profile
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* CREATE / EDIT MARKET ITEM FOR SALE MODAL */}
+      {marketModalOpen && (
+        <div style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(0,0,0,0.5)', backdropFilter: 'blur(6px)', zIndex: 2650, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px', boxSizing: 'border-box' }}>
+          <div style={{ backgroundColor: '#ffffff', borderRadius: '24px', width: '100%', maxWidth: '480px', padding: '24px', boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.25)', position: 'relative', maxHeight: '90vh', overflowY: 'auto', boxSizing: 'border-box' }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '18px' }}>
+              <h3 style={{ fontSize: '18px', fontWeight: 700, color: '#0f172a', margin: 0, display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <ShoppingBag style={{ width: '20px', height: '20px', color: '#059669' }} /> {editingMarketListing ? 'Edit Item Listing' : 'Post Item for Sale'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => {
+                  playClickSound();
+                  setMarketModalOpen(false);
+                  setEditingMarketListing(null);
+                }}
+                style={{ background: 'none', border: 'none', cursor: 'pointer', padding: '4px', color: '#64748b' }}
+              >
+                <X style={{ width: '20px', height: '20px' }} />
+              </button>
+            </div>
+
+            <form onSubmit={handleMarketListingSubmit} style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+              <div>
+                <label style={{ display: 'block', fontSize: '12px', fontWeight: 600, color: '#475569', marginBottom: '6px' }}>Item Title</label>
+                <input
+                  type="text"
+                  required
+                  maxLength={128}
+                  value={marketTitle}
+                  onChange={(e) => setMarketTitle(e.target.value)}
+                  placeholder="e.g. Heavy Duty Cordless Drill Set"
+                  style={{ width: '100%', padding: '10px 14px', borderRadius: '12px', border: '1px solid #cbd5e1', fontSize: '14px', backgroundColor: '#f8fafc', color: '#0f172a', outline: 'none', boxSizing: 'border-box' }}
+                />
+              </div>
+
+              <div>
+                <label style={{ display: 'block', fontSize: '12px', fontWeight: 600, color: '#475569', marginBottom: '6px' }}>Category</label>
+                <select
+                  value={marketCategory}
+                  onChange={(e) => setMarketCategory(e.target.value)}
+                  style={{ width: '100%', padding: '10px 14px', borderRadius: '12px', border: '1px solid #cbd5e1', fontSize: '14px', backgroundColor: '#f8fafc', color: '#0f172a', outline: 'none', boxSizing: 'border-box' }}
+                >
+                  {MARKET_ITEM_CATEGORIES.map(c => (
+                    <option key={c} value={c}>{c}</option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '6px' }}>
+                  <label style={{ fontSize: '12px', fontWeight: 600, color: '#475569' }}>
+                    Selling Price ({activeCurrency.code} • {activeCurrency.symbol})
+                  </label>
+                  <span style={{ fontSize: '11px', fontWeight: 600, color: '#059669' }}>
+                    {activeCurrency.countryName}
+                  </span>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', borderRadius: '12px', border: '1px solid #cbd5e1', backgroundColor: '#f8fafc', overflow: 'hidden' }}>
+                  <span style={{ padding: '10px 12px', backgroundColor: '#ecfdf5', color: '#047857', fontWeight: 800, fontSize: '14px', borderRight: '1px solid #cbd5e1', flexShrink: 0 }}>
+                    {activeCurrency.symbol}
+                  </span>
+                  <input
+                    type="text"
+                    maxLength={64}
+                    value={marketPriceOrReward}
+                    onChange={(e) => setMarketPriceOrReward(e.target.value)}
+                    placeholder={`e.g. ${activeCurrency.symbol}${activeCurrency.symbol.length > 1 && !activeCurrency.symbol.endsWith('$') ? ' ' : ''}${activeCurrency.exampleAmount} or Negotiable`}
+                    style={{ width: '100%', padding: '10px 14px', border: 'none', fontSize: '14px', backgroundColor: 'transparent', color: '#0f172a', outline: 'none', boxSizing: 'border-box' }}
+                  />
+                </div>
+              </div>
+
+              {/* Upload Up to 4 Images from Device */}
+              <div>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '6px' }}>
+                  <label style={{ fontSize: '12px', fontWeight: 600, color: '#475569' }}>Item Photos (Up to 4 images)</label>
+                  <span style={{ fontSize: '11px', fontWeight: 700, color: marketImages.length >= 4 ? '#059669' : '#64748b' }}>
+                    {marketImages.length} / 4
+                  </span>
+                </div>
+                <div style={{ border: '2px dashed #cbd5e1', borderRadius: '12px', padding: '12px', backgroundColor: '#f8fafc', textAlign: 'center' }}>
+                  <input
+                    type="file"
+                    id="market-images-upload"
+                    multiple
+                    accept="image/*"
+                    onChange={handleMarketImagesUpload}
+                    disabled={marketImages.length >= 4}
+                    style={{ display: 'none' }}
+                  />
+                  <label
+                    htmlFor="market-images-upload"
+                    style={{
+                      cursor: marketImages.length >= 4 ? 'not-allowed' : 'pointer',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: '8px',
+                      fontSize: '13px',
+                      fontWeight: 600,
+                      color: marketImages.length >= 4 ? '#94a3b8' : '#059669'
+                    }}
+                  >
+                    <ImageIcon style={{ width: '18px', height: '18px' }} />
+                    {marketImages.length >= 4 ? 'Maximum 4 images uploaded' : 'Choose photos from device'}
+                  </label>
+                </div>
+
+                {marketImages.length > 0 && (
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '8px', marginTop: '10px' }}>
+                    {marketImages.map((imgSrc, idx) => (
+                      <div key={idx} style={{ position: 'relative', height: '72px', borderRadius: '10px', overflow: 'hidden', border: '1px solid #cbd5e1' }}>
+                        <img src={imgSrc} alt={`Preview ${idx + 1}`} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            playClickSound();
+                            handleRemoveMarketImage(idx);
+                          }}
+                          style={{ position: 'absolute', top: '3px', right: '3px', width: '20px', height: '20px', borderRadius: '50%', backgroundColor: 'rgba(15, 23, 42, 0.78)', color: '#ffffff', border: 'none', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', padding: 0 }}
+                          title="Remove photo"
+                        >
+                          <X style={{ width: '12px', height: '12px' }} />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div>
+                <label style={{ display: 'block', fontSize: '12px', fontWeight: 600, color: '#475569', marginBottom: '6px' }}>Description</label>
+                <textarea
+                  required
+                  maxLength={500}
+                  rows={3}
+                  value={marketDescription}
+                  onChange={(e) => setMarketDescription(e.target.value)}
+                  placeholder="Describe item condition, specifications, and pickup details..."
+                  style={{ width: '100%', padding: '10px 14px', borderRadius: '12px', border: '1px solid #cbd5e1', fontSize: '14px', backgroundColor: '#f8fafc', color: '#0f172a', outline: 'none', boxSizing: 'border-box', resize: 'vertical', fontFamily: 'inherit' }}
+                />
+              </div>
+
+              {/* Chosen Location with Search Suggestions + GPS Auto-Detect */}
+              <div style={{ position: 'relative' }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '6px' }}>
+                  <label style={{ fontSize: '12px', fontWeight: 600, color: '#475569' }}>Chosen Map Location</label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      playClickSound();
+                      handleAutoDetectMarketLocation();
+                    }}
+                    disabled={isAutoDetectingMarketLoc}
+                    style={{ background: 'none', border: 'none', color: '#059669', fontSize: '11px', fontWeight: 700, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '4px', padding: 0 }}
+                  >
+                    <Compass style={{ width: '13px', height: '13px' }} />
+                    {isAutoDetectingMarketLoc ? 'Detecting...' : 'Use Current GPS'}
+                  </button>
+                </div>
+                <input
+                  type="text"
+                  required
+                  maxLength={256}
+                  value={marketLocation}
+                  onChange={(e) => handleMarketLocationInputChange(e.target.value)}
+                  placeholder="Type city, street, or choose a suggestion..."
+                  style={{ width: '100%', padding: '10px 14px', borderRadius: '12px', border: '1px solid #cbd5e1', fontSize: '14px', backgroundColor: '#f8fafc', color: '#0f172a', outline: 'none', boxSizing: 'border-box' }}
+                />
+                {marketLocationSuggestions.length > 0 && (
+                  <div style={{ position: 'absolute', left: 0, right: 0, top: '100%', marginTop: '4px', backgroundColor: '#ffffff', borderRadius: '12px', border: '1px solid #cbd5e1', boxShadow: '0 10px 25px rgba(0,0,0,0.12)', zIndex: 20, maxHeight: '160px', overflowY: 'auto' }}>
+                    {marketLocationSuggestions.map((sugg: any, sIdx: number) => (
+                      <button
+                        key={sIdx}
+                        type="button"
+                        onClick={() => {
+                          playClickSound();
+                          setMarketLocation(sugg.display_name);
+                          const pLat = parseFloat(sugg.lat);
+                          const pLng = parseFloat(sugg.lon);
+                          if (isFinite(pLat) && isFinite(pLng)) {
+                            setMarketLat(pLat);
+                            setMarketLng(pLng);
+                          }
+                          setMarketLocationSuggestions([]);
+                        }}
+                        style={{ width: '100%', textAlign: 'left', padding: '9px 12px', background: 'none', border: 'none', borderBottom: '1px solid #f1f5f9', fontSize: '12px', color: '#0f172a', cursor: 'pointer' }}
+                      >
+                        {sugg.display_name}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div>
+                <label style={{ display: 'block', fontSize: '12px', fontWeight: 600, color: '#475569', marginBottom: '6px' }}>Contact Information</label>
+                <input
+                  type="text"
+                  required
+                  maxLength={64}
+                  value={marketContact}
+                  onChange={(e) => setMarketContact(e.target.value)}
+                  placeholder="Phone, WhatsApp, or email"
+                  style={{ width: '100%', padding: '10px 14px', borderRadius: '12px', border: '1px solid #cbd5e1', fontSize: '14px', backgroundColor: '#f8fafc', color: '#0f172a', outline: 'none', boxSizing: 'border-box' }}
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={isSavingMarket}
+                style={{ width: '100%', padding: '12px', backgroundColor: '#059669', color: '#ffffff', border: 'none', borderRadius: '12px', fontSize: '15px', fontWeight: 700, cursor: 'pointer', marginTop: '6px', boxShadow: '0 4px 14px rgba(5, 150, 105, 0.35)', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px' }}
+              >
+                {isSavingMarket ? <Loader2 style={{ width: '18px', height: '18px', animation: 'spin 1s linear infinite' }} /> : (editingMarketListing ? 'Save Changes' : 'Post Item for Sale')}
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* FULL-SCREEN REFERRAL SELFIE & ID DOCUMENTS REVIEW MODAL */}
+      {selectedReferralReview && (() => {
+        const liveReferral = joinedReferrals.find(r => r.id === selectedReferralReview.id) || selectedReferralReview;
+        const statusLabel = liveReferral.status === 'approved'
+          ? 'Approved'
+          : liveReferral.status === 'rejected'
+            ? 'Rejected'
+            : liveReferral.status === 'frozen'
+              ? 'Frozen'
+              : 'Pending Review';
+        const statusColor = liveReferral.status === 'approved'
+          ? '#10b981'
+          : liveReferral.status === 'rejected'
+            ? '#ef4444'
+            : liveReferral.status === 'frozen'
+              ? '#0284c7'
+              : '#f59e0b';
+        return (
+          <div style={{ position: 'fixed', inset: 0, backgroundColor: '#020617', zIndex: 3000, display: 'flex', flexDirection: 'column', color: '#ffffff' }}>
+            {/* Top Full-Screen Inspection Header */}
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', padding: '14px 18px', backgroundColor: '#0f172a', borderBottom: '1px solid #1e293b', flexShrink: 0 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '12px', minWidth: 0, flex: 1 }}>
+                <img src={liveReferral.selfieUrl} alt="Selfie" style={{ width: '40px', height: '40px', borderRadius: '50%', objectFit: 'cover', border: `2px solid ${statusColor}`, flexShrink: 0 }} />
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                    <h3 style={{ fontSize: '16px', fontWeight: 700, color: '#ffffff', margin: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {liveReferral.referredName || liveReferral.referredEmail}
+                    </h3>
+                    <span style={{ fontSize: '10px', fontWeight: 700, padding: '2px 8px', borderRadius: '9999px', backgroundColor: statusColor, color: '#ffffff', textTransform: 'uppercase' }}>
+                      {statusLabel}
+                    </span>
+                  </div>
+                  <div style={{ fontSize: '12px', color: '#94a3b8', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {liveReferral.referredEmail} {liveReferral.referredContact ? `• ${liveReferral.referredContact}` : ''} {liveReferral.referredLocation ? `• ${liveReferral.referredLocation}` : ''}
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  playClickSound();
+                  if (focusedAttachment) {
+                    setFocusedAttachment(null);
+                    setAttachmentZoom(1);
+                  } else {
+                    setSelectedReferralReview(null);
+                    setRejectReasonMode(false);
+                    setFreezeReasonMode(false);
+                  }
+                }}
+                style={{ backgroundColor: '#1e293b', color: '#ffffff', border: '1px solid #334155', borderRadius: '10px', padding: '8px 12px', fontSize: '12px', fontWeight: 700, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}
+              >
+                <X style={{ width: '16px', height: '16px' }} /> {focusedAttachment ? 'Back to All' : 'Close'}
+              </button>
+            </div>
+
+            {/* Main Full-Screen Gallery / Single Zoomed View */}
+            <div style={{ flex: 1, overflowY: 'auto', padding: '16px', display: 'flex', flexDirection: 'column', gap: '16px' }}>
+              {focusedAttachment ? (
+                <div style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: '12px', minHeight: '100%' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '10px', backgroundColor: '#0f172a', padding: '8px 14px', borderRadius: '9999px', border: '1px solid #334155' }}>
+                    <span style={{ fontSize: '13px', fontWeight: 700, color: '#e2e8f0' }}>{focusedAttachment.label}</span>
+                    {focusedAttachment.fileType.startsWith('image/') && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            playClickSound();
+                            setAttachmentZoom(z => Math.max(1, +(z - 0.5).toFixed(1)));
+                          }}
+                          style={{ background: '#1e293b', color: '#ffffff', border: 'none', borderRadius: '6px', padding: '4px 8px', cursor: 'pointer', display: 'flex', alignItems: 'center' }}
+                        >
+                          <ZoomOut style={{ width: '14px', height: '14px' }} />
+                        </button>
+                        <span style={{ fontSize: '11px', color: '#94a3b8' }}>{Math.round(attachmentZoom * 100)}%</span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            playClickSound();
+                            setAttachmentZoom(z => Math.min(3, +(z + 0.5).toFixed(1)));
+                          }}
+                          style={{ background: '#1e293b', color: '#ffffff', border: 'none', borderRadius: '6px', padding: '4px 8px', cursor: 'pointer', display: 'flex', alignItems: 'center' }}
+                        >
+                          <ZoomIn style={{ width: '14px', height: '14px' }} />
+                        </button>
+                      </>
+                    )}
+                  </div>
+                  <div style={{ width: '100%', flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', overflow: 'auto', backgroundColor: '#0f172a', borderRadius: '16px', padding: '12px', boxSizing: 'border-box' }}>
+                    {focusedAttachment.fileType.startsWith('image/') ? (
+                      <img
+                        src={focusedAttachment.dataUrl}
+                        alt={focusedAttachment.label}
+                        style={{ maxWidth: '100%', maxHeight: '72vh', objectFit: 'contain', transform: `scale(${attachmentZoom})`, transition: 'transform 0.2s', borderRadius: '12px' }}
+                      />
+                    ) : (
+                      <iframe
+                        src={focusedAttachment.dataUrl}
+                        title={focusedAttachment.label}
+                        style={{ width: '100%', height: '72vh', border: 'none', borderRadius: '12px', backgroundColor: '#ffffff' }}
+                      />
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <div style={{ maxWidth: '960px', width: '100%', margin: '0 auto', display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(290px, 1fr))', gap: '16px' }}>
+                  {/* Attached Face Selfie Card */}
+                  <div style={{ backgroundColor: '#0f172a', borderRadius: '18px', border: '1px solid #334155', padding: '14px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '6px' }}>
+                      <span style={{ fontSize: '13px', fontWeight: 700, color: '#e2e8f0', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                        <Camera style={{ width: '16px', height: '16px', color: '#a78bfa' }} /> Attached Face Selfie
+                      </span>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            playClickSound();
+                            handleDownloadFile(liveReferral.selfieUrl, `referral_selfie_${liveReferral.referredName || 'user'}.jpg`);
+                          }}
+                          style={{ backgroundColor: '#059669', color: '#ffffff', border: 'none', borderRadius: '8px', padding: '4px 10px', fontSize: '11px', fontWeight: 600, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '4px' }}
+                          title="Download Selfie"
+                        >
+                          <Download style={{ width: '12px', height: '12px' }} /> Download
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            playClickSound();
+                            setAttachmentZoom(1);
+                            setFocusedAttachment({
+                              label: 'Face Selfie',
+                              fileType: 'image/jpeg',
+                              dataUrl: liveReferral.selfieUrl
+                            });
+                          }}
+                          style={{ backgroundColor: '#1e293b', color: '#e2e8f0', border: '1px solid #475569', borderRadius: '8px', padding: '4px 10px', fontSize: '11px', fontWeight: 600, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '4px' }}
+                        >
+                          <Maximize2 style={{ width: '12px', height: '12px' }} /> Zoom
+                        </button>
+                      </div>
+                    </div>
+                    <img
+                      src={liveReferral.selfieUrl}
+                      alt="Referral Face Selfie"
+                      onClick={() => {
+                        playClickSound();
+                        setAttachmentZoom(1);
+                        setFocusedAttachment({
+                          label: 'Face Selfie',
+                          fileType: 'image/jpeg',
+                          dataUrl: liveReferral.selfieUrl
+                        });
+                      }}
+                      style={{ width: '100%', height: '320px', objectFit: 'contain', backgroundColor: '#020617', borderRadius: '12px', cursor: 'pointer' }}
+                    />
+                  </div>
+
+                  {/* Attached ID Document Cards */}
+                  {liveReferral.idDocuments.map((docItem, idx) => (
+                    <div key={idx} style={{ backgroundColor: '#0f172a', borderRadius: '18px', border: '1px solid #334155', padding: '14px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
+                        <span style={{ fontSize: '13px', fontWeight: 700, color: '#e2e8f0', display: 'flex', alignItems: 'center', gap: '6px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          <FileText style={{ width: '16px', height: '16px', color: '#60a5fa', flexShrink: 0 }} /> ID Document {idx + 1}: {docItem.name}
+                        </span>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              playClickSound();
+                              handleDownloadFile(docItem.dataUrl, docItem.name || `id_document_${idx + 1}.jpg`);
+                            }}
+                            style={{ backgroundColor: '#2563eb', color: '#ffffff', border: 'none', borderRadius: '8px', padding: '4px 10px', fontSize: '11px', fontWeight: 600, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '4px' }}
+                            title={`Download ${docItem.name}`}
+                          >
+                            <Download style={{ width: '12px', height: '12px' }} /> Download
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              playClickSound();
+                              setAttachmentZoom(1);
+                              setFocusedAttachment({
+                                label: `ID Document ${idx + 1}: ${docItem.name}`,
+                                fileType: docItem.fileType || 'image/jpeg',
+                                dataUrl: docItem.dataUrl
+                              });
+                            }}
+                            style={{ backgroundColor: '#1e293b', color: '#e2e8f0', border: '1px solid #475569', borderRadius: '8px', padding: '4px 10px', fontSize: '11px', fontWeight: 600, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '4px', flexShrink: 0 }}
+                          >
+                            <Maximize2 style={{ width: '12px', height: '12px' }} /> Expand
+                          </button>
+                        </div>
+                      </div>
+                      {docItem.fileType.startsWith('image/') ? (
+                        <img
+                          src={docItem.dataUrl}
+                          alt={docItem.name}
+                          onClick={() => {
+                            playClickSound();
+                            setAttachmentZoom(1);
+                            setFocusedAttachment({
+                              label: `ID Document ${idx + 1}: ${docItem.name}`,
+                              fileType: docItem.fileType,
+                              dataUrl: docItem.dataUrl
+                            });
+                          }}
+                          style={{ width: '100%', height: '320px', objectFit: 'contain', backgroundColor: '#020617', borderRadius: '12px', cursor: 'pointer' }}
+                        />
+                      ) : (
+                        <iframe
+                          src={docItem.dataUrl}
+                          title={docItem.name}
+                          style={{ width: '100%', height: '320px', border: 'none', borderRadius: '12px', backgroundColor: '#ffffff' }}
+                        />
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {liveReferral.status === 'rejected' && liveReferral.rejectionReason && !rejectReasonMode && !freezeReasonMode && (
+                <div style={{ maxWidth: '960px', width: '100%', margin: '0 auto', backgroundColor: 'rgba(127, 29, 29, 0.5)', border: '1px solid #ef4444', borderRadius: '14px', padding: '12px 16px', fontSize: '13px', color: '#fecaca' }}>
+                  <strong>Previous Rejection Reason:</strong> {liveReferral.rejectionReason}
+                </div>
+              )}
+              {liveReferral.status === 'frozen' && !rejectReasonMode && !freezeReasonMode && (
+                <div style={{ maxWidth: '960px', width: '100%', margin: '0 auto', backgroundColor: 'rgba(12, 74, 110, 0.55)', border: '1px solid #38bdf8', borderRadius: '14px', padding: '12px 16px', fontSize: '13px', color: '#bae6fd' }}>
+                  <strong>Account Frozen:</strong> {liveReferral.frozenReason || 'Account frozen by referrer.'}
+                </div>
+              )}
+            </div>
+
+            {/* Bottom Sticky Decision Bar */}
+            <div style={{ backgroundColor: '#0f172a', borderTop: '1px solid #1e293b', padding: '14px 18px', flexShrink: 0 }}>
+              <div style={{ maxWidth: '760px', margin: '0 auto' }}>
+                {rejectReasonMode ? (
+                  <form onSubmit={handleRejectReferralSubmit} style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                    <div style={{ fontSize: '13px', fontWeight: 700, color: '#fca5a5' }}>
+                      Give a reason for rejecting {liveReferral.referredName || liveReferral.referredEmail}:
+                    </div>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+                      {REFERRAL_REJECT_SUGGESTIONS.map((s) => (
+                        <button
+                          key={s}
+                          type="button"
+                          onClick={() => {
+                            playClickSound();
+                            setReferralRejectReason(s);
+                          }}
+                          style={{
+                            padding: '5px 10px',
+                            borderRadius: '8px',
+                            border: referralRejectReason === s ? '1px solid #ef4444' : '1px solid #334155',
+                            backgroundColor: referralRejectReason === s ? '#7f1d1d' : '#1e293b',
+                            color: '#f1f5f9',
+                            fontSize: '11px',
+                            fontWeight: 600,
+                            cursor: 'pointer'
+                          }}
+                        >
+                          {s}
+                        </button>
+                      ))}
+                    </div>
+                    <textarea
+                      required
+                      maxLength={500}
+                      rows={2}
+                      value={referralRejectReason}
+                      onChange={(e) => setReferralRejectReason(e.target.value)}
+                      placeholder="Explain why this referral is being rejected..."
+                      style={{ width: '100%', padding: '10px 12px', borderRadius: '10px', border: '1px solid #475569', backgroundColor: '#020617', color: '#ffffff', fontSize: '13px', outline: 'none', boxSizing: 'border-box', fontFamily: 'inherit' }}
+                    />
+                    <div style={{ display: 'flex', gap: '10px' }}>
+                      <button
+                        type="button"
+                        disabled={isSubmittingReferralDecision}
+                        onClick={() => {
+                          playClickSound();
+                          setRejectReasonMode(false);
+                        }}
+                        style={{ flex: 1, padding: '11px', backgroundColor: '#1e293b', color: '#e2e8f0', border: '1px solid #334155', borderRadius: '10px', fontSize: '13px', fontWeight: 700, cursor: 'pointer' }}
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={isSubmittingReferralDecision || !referralRejectReason.trim()}
+                        style={{ flex: 2, padding: '11px', backgroundColor: '#dc2626', color: '#ffffff', border: 'none', borderRadius: '10px', fontSize: '13px', fontWeight: 700, cursor: isSubmittingReferralDecision ? 'wait' : 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px' }}
+                      >
+                        {isSubmittingReferralDecision ? <Loader2 style={{ width: '16px', height: '16px', animation: 'spin 1s linear infinite' }} /> : <><XCircle style={{ width: '16px', height: '16px' }} /> Confirm Rejection</>}
+                      </button>
+                    </div>
+                  </form>
+                ) : freezeReasonMode ? (
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      handleToggleFreezeReferral(liveReferral, referralFreezeReason);
+                    }}
+                    style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}
+                  >
+                    <div style={{ fontSize: '13px', fontWeight: 700, color: '#7dd3fc' }}>
+                      Freeze referral account for {liveReferral.referredName || liveReferral.referredEmail}:
+                    </div>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+                      {REFERRAL_FREEZE_SUGGESTIONS.map((s) => (
+                        <button
+                          key={s}
+                          type="button"
+                          onClick={() => {
+                            playClickSound();
+                            setReferralFreezeReason(s);
+                          }}
+                          style={{
+                            padding: '5px 10px',
+                            borderRadius: '8px',
+                            border: referralFreezeReason === s ? '1px solid #38bdf8' : '1px solid #334155',
+                            backgroundColor: referralFreezeReason === s ? '#0c4a6e' : '#1e293b',
+                            color: '#f1f5f9',
+                            fontSize: '11px',
+                            fontWeight: 600,
+                            cursor: 'pointer'
+                          }}
+                        >
+                          {s}
+                        </button>
+                      ))}
+                    </div>
+                    <textarea
+                      maxLength={500}
+                      rows={2}
+                      value={referralFreezeReason}
+                      onChange={(e) => setReferralFreezeReason(e.target.value)}
+                      placeholder="Optional note explaining why this account is frozen..."
+                      style={{ width: '100%', padding: '10px 12px', borderRadius: '10px', border: '1px solid #475569', backgroundColor: '#020617', color: '#ffffff', fontSize: '13px', outline: 'none', boxSizing: 'border-box', fontFamily: 'inherit' }}
+                    />
+                    <div style={{ display: 'flex', gap: '10px' }}>
+                      <button
+                        type="button"
+                        disabled={isSubmittingReferralDecision}
+                        onClick={() => {
+                          playClickSound();
+                          setFreezeReasonMode(false);
+                        }}
+                        style={{ flex: 1, padding: '11px', backgroundColor: '#1e293b', color: '#e2e8f0', border: '1px solid #334155', borderRadius: '10px', fontSize: '13px', fontWeight: 700, cursor: 'pointer' }}
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={isSubmittingReferralDecision}
+                        style={{ flex: 2, padding: '11px', backgroundColor: '#0284c7', color: '#ffffff', border: 'none', borderRadius: '10px', fontSize: '13px', fontWeight: 700, cursor: isSubmittingReferralDecision ? 'wait' : 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px' }}
+                      >
+                        {isSubmittingReferralDecision ? <Loader2 style={{ width: '16px', height: '16px', animation: 'spin 1s linear infinite' }} /> : <><Snowflake style={{ width: '16px', height: '16px' }} /> Confirm Freeze Account</>}
+                      </button>
+                    </div>
+                  </form>
+                ) : (
+                  <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      disabled={isSubmittingReferralDecision}
+                      onClick={() => {
+                        playClickSound();
+                        setRejectReasonMode(true);
+                        setFreezeReasonMode(false);
+                      }}
+                      style={{ flex: 1, padding: '12px', backgroundColor: '#dc2626', color: '#ffffff', border: 'none', borderRadius: '12px', fontSize: '13px', fontWeight: 700, cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px', minWidth: '110px' }}
+                    >
+                      <XCircle style={{ width: '16px', height: '16px' }} /> Reject
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isSubmittingReferralDecision}
+                      onClick={() => {
+                        playClickSound();
+                        if (liveReferral.status === 'frozen') {
+                          handleToggleFreezeReferral(liveReferral);
+                        } else {
+                          setFreezeReasonMode(true);
+                          setRejectReasonMode(false);
+                        }
+                      }}
+                      style={{ flex: 1, padding: '12px', backgroundColor: '#0284c7', color: '#ffffff', border: 'none', borderRadius: '12px', fontSize: '13px', fontWeight: 700, cursor: isSubmittingReferralDecision ? 'wait' : 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px', minWidth: '120px' }}
+                    >
+                      <Snowflake style={{ width: '16px', height: '16px' }} /> {liveReferral.status === 'frozen' ? 'Unfreeze' : 'Freeze Account'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isSubmittingReferralDecision}
+                      onClick={() => {
+                        playClickSound();
+                        handleApproveReferral(liveReferral);
+                      }}
+                      style={{ flex: 1.2, padding: '12px', backgroundColor: '#059669', color: '#ffffff', border: 'none', borderRadius: '12px', fontSize: '13px', fontWeight: 700, cursor: isSubmittingReferralDecision ? 'wait' : 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px', minWidth: '140px' }}
+                    >
+                      {isSubmittingReferralDecision ? <Loader2 style={{ width: '16px', height: '16px', animation: 'spin 1s linear infinite' }} /> : <><CheckCircle2 style={{ width: '16px', height: '16px' }} /> Approve Referral</>}
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* NOTIFICATIONS MODAL (Latest Services & Market Item Posts) */}
+      {notificationsModalOpen && (
+        <div style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(15, 23, 42, 0.58)', backdropFilter: 'blur(6px)', zIndex: 2900, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px', boxSizing: 'border-box' }}>
+          <div style={{ backgroundColor: '#ffffff', borderRadius: '24px', width: '100%', maxWidth: '460px', maxHeight: '84vh', display: 'flex', flexDirection: 'column', overflow: 'hidden', boxShadow: '0 25px 50px -12px rgba(0,0,0,0.35)', animation: 'bounceIn 0.3s ease-out', boxSizing: 'border-box' }}>
+            <div style={{ padding: '16px 20px', borderBottom: '1px solid #e2e8f0', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', backgroundColor: '#f8fafc' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                <div style={{ width: '36px', height: '36px', borderRadius: '12px', backgroundColor: '#fef3c7', color: '#d97706', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                  <Bell style={{ width: '19px', height: '19px' }} />
+                </div>
+                <div>
+                  <h3 style={{ fontSize: '16px', fontWeight: 800, color: '#0f172a', margin: 0 }}>
+                    Notifications {unreadPostNotifCount > 0 ? `(${unreadPostNotifCount} new)` : ''}
+                  </h3>
+                  <p style={{ fontSize: '11px', color: '#64748b', margin: '1px 0 0 0' }}>
+                    Latest service &amp; market item posts
+                  </p>
+                </div>
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                {unreadPostNotifCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      playClickSound();
+                      markAllNotifsRead();
+                    }}
+                    style={{ backgroundColor: '#eff6ff', color: '#2563eb', border: '1px solid #bfdbfe', borderRadius: '8px', padding: '5px 8px', fontSize: '11px', fontWeight: 700, cursor: 'pointer' }}
+                  >
+                    Mark read
+                  </button>
+                )}
+                {visiblePostNotifications.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      playClickSound();
+                      clearAllNotifications();
+                    }}
+                    style={{ backgroundColor: '#fef2f2', color: '#dc2626', border: '1px solid #fecaca', borderRadius: '8px', padding: '5px 8px', fontSize: '11px', fontWeight: 700, cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
+                    title="Clear all notifications"
+                  >
+                    <Trash2 style={{ width: '12px', height: '12px' }} /> Clear
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    playClickSound();
+                    setActiveFeatureInfo('notifications');
+                  }}
+                  style={{ width: '30px', height: '30px', borderRadius: '8px', backgroundColor: '#eff6ff', color: '#2563eb', border: '1px solid #bfdbfe', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer' }}
+                  title="About Notifications"
+                  aria-label="About Notifications feature"
+                >
+                  <Info style={{ width: '15px', height: '15px' }} />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    playClickSound();
+                    setNotificationsModalOpen(false);
+                    setSettingsModalOpen(true);
+                  }}
+                  style={{ width: '30px', height: '30px', borderRadius: '8px', backgroundColor: '#ffffff', color: '#475569', border: '1px solid #cbd5e1', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer' }}
+                  title="Notification Settings"
+                >
+                  <Settings style={{ width: '15px', height: '15px' }} />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    playClickSound();
+                    setNotificationsModalOpen(false);
+                  }}
+                  style={{ background: 'none', border: 'none', color: '#64748b', cursor: 'pointer', padding: '4px' }}
+                >
+                  <X style={{ width: '20px', height: '20px' }} />
+                </button>
+              </div>
+            </div>
+
+            <div style={{ flex: 1, overflowY: 'auto', padding: '14px 16px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
+              {!notificationsEnabled ? (
+                <div style={{ textAlign: 'center', padding: '32px 16px', color: '#64748b' }}>
+                  <Bell style={{ width: '36px', height: '36px', color: '#cbd5e1', margin: '0 auto 10px auto' }} />
+                  <p style={{ fontWeight: 700, color: '#0f172a', margin: '0 0 6px 0' }}>Notifications are turned off</p>
+                  <p style={{ fontSize: '12px', margin: '0 0 14px 0' }}>Enable Notifications in Settings to get alerts for the latest services and items.</p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      playClickSound();
+                      setNotificationsModalOpen(false);
+                      setSettingsModalOpen(true);
+                    }}
+                    style={{ backgroundColor: '#0f172a', color: '#ffffff', border: 'none', borderRadius: '10px', padding: '8px 14px', fontSize: '12px', fontWeight: 700, cursor: 'pointer' }}
+                  >
+                    Open Settings
+                  </button>
+                </div>
+              ) : visiblePostNotifications.length === 0 ? (
+                <div style={{ textAlign: 'center', padding: '36px 16px', color: '#64748b' }}>
+                  <Bell style={{ width: '34px', height: '34px', color: '#cbd5e1', margin: '0 auto 10px auto' }} />
+                  <p style={{ fontWeight: 700, color: '#0f172a', margin: '0 0 4px 0' }}>No notifications</p>
+                  <p style={{ fontSize: '12px', margin: 0 }}>New service and market item posts will appear here with a glowing bell alert.</p>
+                </div>
+              ) : (
+                visiblePostNotifications.map((notif) => {
+                  const isUnread = !readNotifIds.includes(notif.id);
+                  return (
+                    <div
+                      key={notif.id}
+                      onClick={() => {
+                        playClickSound();
+                        markNotifAsRead(notif.id);
+                        setNotificationsModalOpen(false);
+                        if (notif.kind === 'service') {
+                          const targetSvc = services.find(s => s.id === notif.refId);
+                          if (targetSvc) {
+                            const lat = Number(targetSvc.lat);
+                            const lng = Number(targetSvc.lng);
+                            if (isFinite(lat) && isFinite(lng) && mapInstanceRef.current) {
+                              try { mapInstanceRef.current.flyTo([lat, lng], 15, { animate: true, duration: 1.0 }); } catch {}
+                            }
+                            setSelectedServiceProfile(targetSvc);
+                          }
+                        } else {
+                          const targetItem = marketListings.find(m => m.id === notif.refId);
+                          if (targetItem) {
+                            handleViewListingOnMap(targetItem);
+                          }
+                        }
+                      }}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '10px',
+                        padding: '10px 12px',
+                        borderRadius: '14px',
+                        backgroundColor: isUnread ? '#fffbeb' : '#f8fafc',
+                        border: isUnread ? '1.5px solid #fcd34d' : '1px solid #e2e8f0',
+                        cursor: 'pointer',
+                        transition: 'all 0.15s'
+                      }}
+                    >
+                      {notif.image ? (
+                        <img
+                          src={notif.image}
+                          alt={notif.title}
+                          style={{
+                            width: '44px',
+                            height: '44px',
+                            borderRadius: notif.kind === 'service' ? '50%' : '10px',
+                            objectFit: 'cover',
+                            border: notif.kind === 'service' ? '2px solid #2563eb' : '2px solid #059669',
+                            flexShrink: 0
+                          }}
+                        />
+                      ) : (
+                        <div
+                          style={{
+                            width: '44px',
+                            height: '44px',
+                            borderRadius: notif.kind === 'service' ? '50%' : '10px',
+                            backgroundColor: notif.kind === 'service' ? '#dbeafe' : '#d1fae5',
+                            color: notif.kind === 'service' ? '#2563eb' : '#059669',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            flexShrink: 0
+                          }}
+                        >
+                          {notif.kind === 'service' ? <Briefcase style={{ width: '18px', height: '18px' }} /> : <ShoppingBag style={{ width: '18px', height: '18px' }} />}
+                        </div>
+                      )}
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px', marginBottom: '2px' }}>
+                          <span style={{ fontSize: '10px', fontWeight: 800, padding: '1px 7px', borderRadius: '9999px', backgroundColor: notif.kind === 'service' ? '#dbeafe' : '#d1fae5', color: notif.kind === 'service' ? '#1d4ed8' : '#047857' }}>
+                            {notif.kind === 'service' ? 'New Service' : 'New Item'}
+                          </span>
+                          <span style={{ fontSize: '10px', color: '#64748b', fontWeight: 600 }}>
+                            {formatRelativeNotifTime(notif.createdAt)}
+                          </span>
+                        </div>
+                        <div style={{ fontSize: '13px', fontWeight: 700, color: '#0f172a', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          {notif.title}
+                        </div>
+                        <div style={{ fontSize: '11px', color: '#475569', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          {notif.subtitle}
+                        </div>
+                        <div style={{ fontSize: '10px', color: '#64748b', display: 'flex', alignItems: 'center', gap: '3px', marginTop: '2px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          <MapPin style={{ width: '10px', height: '10px', flexShrink: 0 }} />
+                          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{notif.location}</span>
+                        </div>
+                      </div>
+                      {isUnread && (
+                        <span style={{ width: '8px', height: '8px', borderRadius: '50%', backgroundColor: '#f59e0b', flexShrink: 0 }} />
+                      )}
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          playClickSound();
+                          clearSingleNotification(notif.id);
+                        }}
+                        title="Clear notification"
+                        aria-label="Clear notification"
+                        style={{
+                          width: '26px',
+                          height: '26px',
+                          borderRadius: '8px',
+                          backgroundColor: '#ffffff',
+                          color: '#64748b',
+                          border: '1px solid #e2e8f0',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          cursor: 'pointer',
+                          flexShrink: 0,
+                          padding: 0
+                        }}
+                      >
+                        <X style={{ width: '13px', height: '13px' }} />
+                      </button>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* SEARCHED LOCATION ITEMS & SERVICES MODAL */}
+      {searchedLocationResultsOpen && searchedAreaFilter && (
+        <div style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(15, 23, 42, 0.55)', backdropFilter: 'blur(6px)', zIndex: 2880, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px', boxSizing: 'border-box' }}>
+          <div style={{ backgroundColor: '#ffffff', borderRadius: '24px', width: '100%', maxWidth: '500px', maxHeight: '84vh', display: 'flex', flexDirection: 'column', overflow: 'hidden', boxShadow: '0 25px 50px -12px rgba(0,0,0,0.35)', animation: 'bounceIn 0.3s ease-out', boxSizing: 'border-box' }}>
+            <div style={{ padding: '16px 20px', borderBottom: '1px solid #e2e8f0', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', backgroundColor: '#f8fafc' }}>
+              <div style={{ minWidth: 0, flex: 1 }}>
+                <div style={{ fontSize: '11px', fontWeight: 800, color: '#2563eb', textTransform: 'uppercase' }}>Available in Searched Location</div>
+                <h3 style={{ fontSize: '16px', fontWeight: 800, color: '#0f172a', margin: '2px 0 0 0', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {searchedAreaFilter.shortName}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  playClickSound();
+                  setSearchedLocationResultsOpen(false);
+                }}
+                style={{ background: 'none', border: 'none', color: '#64748b', cursor: 'pointer', padding: '4px' }}
+              >
+                <X style={{ width: '20px', height: '20px' }} />
+              </button>
+            </div>
+
+            {/* Category Tabs */}
+            <div style={{ padding: '10px 16px', borderBottom: '1px solid #f1f5f9', display: 'flex', gap: '6px' }}>
+              {[
+                { key: 'all', label: `All (${searchedAreaServices.length + searchedAreaMarketItems.length})` },
+                { key: 'services', label: `Services (${searchedAreaServices.length})` },
+                { key: 'market', label: `Items (${searchedAreaMarketItems.length})` }
+              ].map((tab) => (
+                <button
+                  key={tab.key}
+                  type="button"
+                  onClick={() => {
+                    playClickSound();
+                    setSearchedResultsTab(tab.key as 'all' | 'services' | 'market');
+                  }}
+                  style={{
+                    flex: 1,
+                    padding: '7px 8px',
+                    borderRadius: '10px',
+                    border: searchedResultsTab === tab.key ? '1px solid #0f172a' : '1px solid #e2e8f0',
+                    backgroundColor: searchedResultsTab === tab.key ? '#0f172a' : '#f8fafc',
+                    color: searchedResultsTab === tab.key ? '#ffffff' : '#475569',
+                    fontSize: '12px',
+                    fontWeight: 700,
+                    cursor: 'pointer'
+                  }}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+
+            <div style={{ flex: 1, overflowY: 'auto', padding: '14px 16px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
+              {(searchedResultsTab === 'all' || searchedResultsTab === 'services') && searchedAreaServices.map((service) => (
+                <div
+                  key={`sa_svc_${service.id}`}
+                  style={{ display: 'flex', alignItems: 'center', gap: '10px', padding: '10px 12px', borderRadius: '14px', backgroundColor: '#f8fafc', border: '1px solid #e2e8f0' }}
+                >
+                  {service.providerLogo ? (
+                    <img src={service.providerLogo} alt={service.name} style={{ width: '40px', height: '40px', borderRadius: '50%', objectFit: 'cover', border: '2px solid #2563eb', flexShrink: 0 }} />
+                  ) : (
+                    <div style={{ width: '40px', height: '40px', borderRadius: '50%', backgroundColor: '#2563eb', color: '#ffffff', display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 700, fontSize: '13px', flexShrink: 0 }}>
+                      {service.name.split(' ').map(n => n[0]).join('').substring(0, 2).toUpperCase()}
+                    </div>
+                  )}
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                      <span style={{ fontSize: '13px', fontWeight: 700, color: '#0f172a', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{service.name}</span>
+                      <span style={{ fontSize: '10px', fontWeight: 700, backgroundColor: '#dbeafe', color: '#1d4ed8', padding: '1px 6px', borderRadius: '9999px', flexShrink: 0 }}>{service.trade}</span>
+                    </div>
+                    <div style={{ fontSize: '11px', color: '#64748b', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {service.location}
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', gap: '5px', flexShrink: 0 }}>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        playClickSound();
+                        setSearchedLocationResultsOpen(false);
+                        setSelectedServiceProfile(service);
+                      }}
+                      style={{ padding: '6px 9px', borderRadius: '8px', backgroundColor: '#eff6ff', color: '#2563eb', border: '1px solid #bfdbfe', fontSize: '11px', fontWeight: 700, cursor: 'pointer' }}
+                    >
+                      View
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        playClickSound();
+                        setSearchedLocationResultsOpen(false);
+                        handleHireService(service);
+                      }}
+                      style={{ padding: '6px 9px', borderRadius: '8px', backgroundColor: '#0f172a', color: '#ffffff', border: 'none', fontSize: '11px', fontWeight: 700, cursor: 'pointer' }}
+                    >
+                      Hire
+                    </button>
+                  </div>
+                </div>
+              ))}
+
+              {(searchedResultsTab === 'all' || searchedResultsTab === 'market') && searchedAreaMarketItems.map((item) => {
+                const displayPrice = item.priceOrReward
+                  ? formatPriceWithCurrencySymbol(item.priceOrReward, activeCurrency, item.currencyCode)
+                  : '';
+                return (
+                  <div
+                    key={`sa_mkt_${item.id}`}
+                    style={{ display: 'flex', alignItems: 'center', gap: '10px', padding: '10px 12px', borderRadius: '14px', backgroundColor: '#f8fafc', border: '1px solid #d1fae5' }}
+                  >
+                    {item.images && item.images.length > 0 ? (
+                      <img src={item.images[0]} alt={item.title} style={{ width: '42px', height: '42px', borderRadius: '10px', objectFit: 'cover', border: '2px solid #059669', flexShrink: 0 }} />
+                    ) : (
+                      <div style={{ width: '42px', height: '42px', borderRadius: '10px', backgroundColor: '#d1fae5', color: '#059669', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
+                        <ShoppingBag style={{ width: '18px', height: '18px' }} />
+                      </div>
+                    )}
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                        <span style={{ fontSize: '13px', fontWeight: 700, color: '#0f172a', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{item.title}</span>
+                        {displayPrice && (
+                          <span style={{ fontSize: '10px', fontWeight: 800, backgroundColor: '#d1fae5', color: '#047857', padding: '1px 6px', borderRadius: '9999px', flexShrink: 0 }}>{displayPrice}</span>
+                        )}
+                      </div>
+                      <div style={{ fontSize: '11px', color: '#64748b', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {item.category} • {item.location}
+                      </div>
+                    </div>
+                    <div style={{ display: 'flex', gap: '5px', flexShrink: 0 }}>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          playClickSound();
+                          setSearchedLocationResultsOpen(false);
+                          handleViewListingOnMap(item);
+                        }}
+                        style={{ padding: '6px 9px', borderRadius: '8px', backgroundColor: '#059669', color: '#ffffff', border: 'none', fontSize: '11px', fontWeight: 700, cursor: 'pointer' }}
+                      >
+                        Map
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          playClickSound();
+                          setSearchedLocationResultsOpen(false);
+                          setSelectedMarketListing(item);
+                        }}
+                        style={{ padding: '6px 9px', borderRadius: '8px', backgroundColor: '#0f172a', color: '#ffffff', border: 'none', fontSize: '11px', fontWeight: 700, cursor: 'pointer' }}
+                      >
+                        View
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+
+              {((searchedResultsTab === 'all' && searchedAreaServices.length === 0 && searchedAreaMarketItems.length === 0) ||
+                (searchedResultsTab === 'services' && searchedAreaServices.length === 0) ||
+                (searchedResultsTab === 'market' && searchedAreaMarketItems.length === 0)) && (
+                <div style={{ textAlign: 'center', padding: '28px 16px', color: '#64748b' }}>
+                  <p style={{ fontWeight: 700, color: '#0f172a', margin: '0 0 4px 0' }}>Nothing listed in {searchedAreaFilter.shortName} yet</p>
+                  <p style={{ fontSize: '12px', margin: 0 }}>Try increasing your miles radius or searching another nearby city.</p>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* DELETE REFERRAL / MARKET LISTING CONFIRMATION MODAL */}
+      {marketListingToDelete && (
+        <div style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(0,0,0,0.6)', backdropFilter: 'blur(6px)', zIndex: 2850, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px', boxSizing: 'border-box' }}>
+          <div style={{ backgroundColor: '#ffffff', borderRadius: '24px', width: '100%', maxWidth: '380px', padding: '24px', boxShadow: '0 25px 50px -12px rgba(0,0,0,0.3)', textAlign: 'center', boxSizing: 'border-box' }}>
+            <div style={{ width: '56px', height: '56px', borderRadius: '50%', backgroundColor: '#fee2e2', color: '#dc2626', display: 'flex', alignItems: 'center', justifyContent: 'center', margin: '0 auto 14px auto' }}>
+              <Trash2 style={{ width: '28px', height: '28px' }} />
+            </div>
+            <h3 style={{ fontSize: '18px', fontWeight: 700, color: '#0f172a', margin: '0 0 8px 0' }}>Delete Listing?</h3>
+            <p style={{ fontSize: '13px', color: '#475569', margin: '0 0 20px 0', lineHeight: 1.5 }}>
+              Remove <strong>{marketListingToDelete.title}</strong> from Market?
+            </p>
+            <div style={{ display: 'flex', gap: '10px' }}>
+              <button
+                type="button"
+                disabled={isDeletingMarketListing}
+                onClick={() => {
+                  playClickSound();
+                  setMarketListingToDelete(null);
+                }}
+                style={{ flex: 1, padding: '11px', backgroundColor: '#f1f5f9', color: '#334155', border: '1px solid #cbd5e1', borderRadius: '12px', fontSize: '14px', fontWeight: 700, cursor: 'pointer' }}
+              >
+                Keep
+              </button>
+              <button
+                type="button"
+                disabled={isDeletingMarketListing}
+                onClick={() => {
+                  playClickSound();
+                  handleConfirmDeleteMarketListing();
+                }}
+                style={{ flex: 1, padding: '11px', backgroundColor: '#dc2626', color: '#ffffff', border: 'none', borderRadius: '12px', fontSize: '14px', fontWeight: 700, cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px' }}
+              >
+                {isDeletingMarketListing ? <Loader2 style={{ width: '16px', height: '16px', animation: 'spin 1s linear infinite' }} /> : 'Delete'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* FULL-SCREEN ITEM IMAGE VIEWER (LIGHTBOX SLIDESHOW & ZOOM) */}
+      {fullScreenItemViewer && (() => {
+        const imgs = fullScreenItemViewer.images;
+        const safeIdx = imgs.length > 0 ? fullScreenItemViewer.index % imgs.length : 0;
+        const currentSrc = imgs[safeIdx];
+        return (
+          <div
+            onClick={() => {
+              playClickSound();
+              setFullScreenItemViewer(null);
+            }}
+            style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(2, 6, 23, 0.94)', backdropFilter: 'blur(8px)', zIndex: 3300, display: 'flex', flexDirection: 'column', justifyContent: 'space-between', padding: '16px', boxSizing: 'border-box' }}
+          >
+            {/* Top Controls */}
+            <div
+              onClick={(e) => e.stopPropagation()}
+              style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', color: '#ffffff', flexWrap: 'wrap' }}
+            >
+              <div style={{ minWidth: 0, flex: 1 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                  <h3 style={{ fontSize: '15px', fontWeight: 700, margin: 0, color: '#ffffff', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {fullScreenItemViewer.title}
+                  </h3>
+                  {fullScreenItemViewer.price && (
+                    <span style={{ backgroundColor: '#059669', color: '#ffffff', fontSize: '11px', fontWeight: 800, padding: '2px 8px', borderRadius: '9999px' }}>
+                      {fullScreenItemViewer.price}
+                    </span>
+                  )}
+                </div>
+                {imgs.length > 1 && (
+                  <div style={{ fontSize: '11px', color: '#cbd5e1', marginTop: '2px' }}>
+                    Photo {safeIdx + 1} of {imgs.length}
+                  </div>
+                )}
+              </div>
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    playClickSound();
+                    setFullScreenItemZoom(z => Math.max(1, Math.round((z - 0.5) * 10) / 10));
+                  }}
+                  style={{ width: '34px', height: '34px', borderRadius: '10px', backgroundColor: 'rgba(255,255,255,0.14)', color: '#ffffff', border: '1px solid rgba(255,255,255,0.2)', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer' }}
+                  title="Zoom Out"
+                >
+                  <ZoomOut style={{ width: '16px', height: '16px' }} />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    playClickSound();
+                    setFullScreenItemZoom(1);
+                  }}
+                  style={{ height: '34px', padding: '0 10px', borderRadius: '10px', backgroundColor: 'rgba(255,255,255,0.14)', color: '#ffffff', border: '1px solid rgba(255,255,255,0.2)', fontSize: '12px', fontWeight: 700, cursor: 'pointer' }}
+                  title="Reset Zoom"
+                >
+                  {Math.round(fullScreenItemZoom * 100)}%
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    playClickSound();
+                    setFullScreenItemZoom(z => Math.min(3, Math.round((z + 0.5) * 10) / 10));
+                  }}
+                  style={{ width: '34px', height: '34px', borderRadius: '10px', backgroundColor: 'rgba(255,255,255,0.14)', color: '#ffffff', border: '1px solid rgba(255,255,255,0.2)', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer' }}
+                  title="Zoom In"
+                >
+                  <ZoomIn style={{ width: '16px', height: '16px' }} />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    playClickSound();
+                    setFullScreenItemViewer(null);
+                  }}
+                  style={{ width: '34px', height: '34px', borderRadius: '10px', backgroundColor: '#ef4444', color: '#ffffff', border: 'none', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer' }}
+                  title="Close Full Screen"
+                >
+                  <X style={{ width: '18px', height: '18px' }} />
+                </button>
+              </div>
+            </div>
+
+            {/* Center Full-Screen Image */}
+            <div
+              onClick={(e) => e.stopPropagation()}
+              style={{ position: 'relative', flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', overflow: 'auto', margin: '12px 0' }}
+            >
+              {currentSrc && (
+                <img
+                  src={currentSrc}
+                  alt={fullScreenItemViewer.title}
+                  onClick={() => {
+                    playClickSound();
+                    setFullScreenItemZoom(z => (z > 1 ? 1 : 1.75));
+                  }}
+                  style={{
+                    maxWidth: '100%',
+                    maxHeight: '100%',
+                    objectFit: 'contain',
+                    borderRadius: '12px',
+                    transform: `scale(${fullScreenItemZoom})`,
+                    transition: 'transform 0.2s ease',
+                    cursor: fullScreenItemZoom > 1 ? 'zoom-out' : 'zoom-in',
+                    boxShadow: '0 20px 50px rgba(0,0,0,0.5)'
+                  }}
+                />
+              )}
+
+              {imgs.length > 1 && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      playClickSound();
+                      setFullScreenItemZoom(1);
+                      setFullScreenItemViewer(prev => prev ? { ...prev, index: (prev.index - 1 + prev.images.length) % prev.images.length } : null);
+                    }}
+                    style={{ position: 'fixed', left: '16px', top: '50%', transform: 'translateY(-50%)', width: '42px', height: '42px', borderRadius: '50%', backgroundColor: 'rgba(15, 23, 42, 0.78)', color: '#ffffff', border: '1px solid rgba(255,255,255,0.28)', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', zIndex: 5 }}
+                    aria-label="Previous photo"
+                  >
+                    <ChevronLeft style={{ width: '22px', height: '22px' }} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      playClickSound();
+                      setFullScreenItemZoom(1);
+                      setFullScreenItemViewer(prev => prev ? { ...prev, index: (prev.index + 1) % prev.images.length } : null);
+                    }}
+                    style={{ position: 'fixed', right: '16px', top: '50%', transform: 'translateY(-50%)', width: '42px', height: '42px', borderRadius: '50%', backgroundColor: 'rgba(15, 23, 42, 0.78)', color: '#ffffff', border: '1px solid rgba(255,255,255,0.28)', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', zIndex: 5 }}
+                    aria-label="Next photo"
+                  >
+                    <ChevronRight style={{ width: '22px', height: '22px' }} />
+                  </button>
+                </>
+              )}
+            </div>
+
+            {/* Bottom Thumbnails */}
+            {imgs.length > 1 && (
+              <div
+                onClick={(e) => e.stopPropagation()}
+                style={{ display: 'flex', justifyContent: 'center', gap: '8px', flexWrap: 'wrap' }}
+              >
+                {imgs.map((thumb, idx) => (
+                  <img
+                    key={idx}
+                    src={thumb}
+                    alt={`Full screen thumbnail ${idx + 1}`}
+                    onClick={() => {
+                      playClickSound();
+                      setFullScreenItemZoom(1);
+                      setFullScreenItemViewer(prev => prev ? { ...prev, index: idx } : null);
+                    }}
+                    style={{
+                      width: '56px',
+                      height: '44px',
+                      objectFit: 'cover',
+                      borderRadius: '8px',
+                      border: idx === safeIdx ? '2.5px solid #10b981' : '1.5px solid rgba(255,255,255,0.3)',
+                      opacity: idx === safeIdx ? 1 : 0.6,
+                      cursor: 'pointer'
+                    }}
+                  />
+                ))}
+              </div>
+            )}
+          </div>
+        );
+      })()}
+
+      {/* SUBSCRIPTION MONTHLY FEE CUSTOMIZATION MODAL */}
+      {subscriptionFeeModalOpen && (
+        <div
+          onClick={() => {
+            playClickSound();
+            setSubscriptionFeeModalOpen(false);
+          }}
+          style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(15, 23, 42, 0.6)', backdropFilter: 'blur(6px)', zIndex: 3250, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px', boxSizing: 'border-box' }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            style={{ backgroundColor: '#ffffff', borderRadius: '22px', width: '100%', maxWidth: '380px', padding: '22px', boxShadow: '0 25px 50px -12px rgba(0,0,0,0.3)', animation: 'bounceIn 0.3s ease-out', boxSizing: 'border-box' }}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
+              <h3 style={{ fontSize: '16px', fontWeight: 800, color: '#0f172a', margin: 0 }}>
+                Set Monthly Subscription Fee ({activeCurrency.code})
+              </h3>
+              <button
+                type="button"
+                onClick={() => {
+                  playClickSound();
+                  setSubscriptionFeeModalOpen(false);
+                }}
+                style={{ background: 'none', border: 'none', color: '#64748b', cursor: 'pointer' }}
+              >
+                <X style={{ width: '18px', height: '18px' }} />
+              </button>
+            </div>
+            <p style={{ fontSize: '12px', color: '#475569', margin: '0 0 14px 0' }}>
+              Customize the monthly profit earned per approved active referral subscription.
+            </p>
+            <input
+              type="number"
+              min="0"
+              step="any"
+              value={tempFeeInput}
+              onChange={(e) => setTempFeeInput(e.target.value)}
+              placeholder="e.g. 15.00"
+              style={{ width: '100%', padding: '10px 12px', borderRadius: '10px', border: '1px solid #cbd5e1', fontSize: '14px', outline: 'none', boxSizing: 'border-box', marginBottom: '14px' }}
+            />
+            <div style={{ display: 'flex', gap: '8px' }}>
+              <button
+                type="button"
+                onClick={() => {
+                  playClickSound();
+                  setCustomSubMonthlyFee(0);
+                  localStorage.removeItem('osm_custom_sub_fee');
+                  setSubscriptionFeeModalOpen(false);
+                }}
+                style={{ flex: 1, padding: '10px', backgroundColor: '#f1f5f9', color: '#475569', border: '1px solid #cbd5e1', borderRadius: '10px', fontSize: '12px', fontWeight: 700, cursor: 'pointer' }}
+              >
+                Reset Default
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  playClickSound();
+                  const val = parseFloat(tempFeeInput);
+                  if (!isNaN(val) && val >= 0) {
+                    setCustomSubMonthlyFee(val);
+                    localStorage.setItem('osm_custom_sub_fee', String(val));
+                  }
+                  setSubscriptionFeeModalOpen(false);
+                }}
+                style={{ flex: 1, padding: '10px', backgroundColor: '#059669', color: '#ffffff', border: 'none', borderRadius: '10px', fontSize: '12px', fontWeight: 700, cursor: 'pointer' }}
+              >
+                Save Fee
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* FEATURE INFORMATION EXPLANATION MODAL */}
+      {activeFeatureInfo && (() => {
+        const info = FEATURE_INFO_MAP[activeFeatureInfo];
+        return (
+          <div
+            onClick={() => {
+              playClickSound();
+              setActiveFeatureInfo(null);
+            }}
+            style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(15, 23, 42, 0.58)', backdropFilter: 'blur(6px)', zIndex: 3200, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px', boxSizing: 'border-box' }}
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              style={{ backgroundColor: '#ffffff', borderRadius: '24px', width: '100%', maxWidth: '420px', padding: '24px', boxShadow: '0 25px 50px -12px rgba(0,0,0,0.32)', animation: 'bounceIn 0.3s ease-out', boxSizing: 'border-box', position: 'relative' }}
+            >
+              <button
+                type="button"
+                onClick={() => {
+                  playClickSound();
+                  setActiveFeatureInfo(null);
+                }}
+                style={{ position: 'absolute', top: '16px', right: '16px', background: 'none', border: 'none', color: '#64748b', cursor: 'pointer', padding: '4px' }}
+                title="Close"
+              >
+                <X style={{ width: '20px', height: '20px' }} />
+              </button>
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: '12px', marginBottom: '14px' }}>
+                <div style={{ width: '44px', height: '44px', borderRadius: '14px', backgroundColor: info.bgTint, color: info.accentColor, display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
+                  <Info style={{ width: '22px', height: '22px' }} />
+                </div>
+                <div>
+                  <span style={{ fontSize: '10px', fontWeight: 800, textTransform: 'uppercase', letterSpacing: '0.05em', color: info.accentColor }}>
+                    {info.badge}
+                  </span>
+                  <h3 style={{ fontSize: '18px', fontWeight: 800, color: '#0f172a', margin: '1px 0 0 0' }}>
+                    {info.title}
+                  </h3>
+                </div>
+              </div>
+
+              <p style={{ fontSize: '13px', color: '#334155', lineHeight: 1.55, margin: '0 0 14px 0' }}>
+                {info.description}
+              </p>
+
+              <div style={{ backgroundColor: '#f8fafc', borderRadius: '14px', padding: '12px 14px', border: '1px solid #e2e8f0', display: 'flex', flexDirection: 'column', gap: '8px', marginBottom: '18px' }}>
+                {info.highlights.map((bullet, idx) => (
+                  <div key={idx} style={{ display: 'flex', alignItems: 'flex-start', gap: '8px', fontSize: '12px', color: '#475569', lineHeight: 1.45 }}>
+                    <CheckCircle2 style={{ width: '15px', height: '15px', color: info.accentColor, flexShrink: 0, marginTop: '2px' }} />
+                    <span>{bullet}</span>
+                  </div>
+                ))}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  playClickSound();
+                  setActiveFeatureInfo(null);
+                }}
+                style={{ width: '100%', padding: '11px', backgroundColor: '#0f172a', color: '#ffffff', border: 'none', borderRadius: '12px', fontSize: '13px', fontWeight: 700, cursor: 'pointer' }}
+              >
+                Got It
+              </button>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* FIXED SMALL WHITE BOTTOM NAVIGATION BAR WITH BLACK ICONS (GiGs strictly in the middle) */}
+      <nav style={{ position: 'fixed', bottom: 0, left: 0, right: 0, height: '56px', backgroundColor: '#ffffff', borderTop: '1px solid #e2e8f0', display: 'flex', alignItems: 'center', justifyContent: 'space-around', zIndex: 1000, boxShadow: '0 -4px 20px rgba(0,0,0,0.08)' }}>
+        {/* Seekers Tab */}
+        <button
+          type="button"
+          onClick={() => {
+            playClickSound();
+            setActiveTab('seekers');
+          }}
+          style={{ flex: 1, background: 'none', border: 'none', cursor: 'pointer', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '2px', color: activeTab === 'seekers' ? '#000000' : '#475569', transition: 'color 0.2s', padding: '4px 2px' }}
+        >
+          <Users style={{ width: '18px', height: '18px', color: '#000000' }} />
+          <span style={{ fontSize: '10px', fontWeight: activeTab === 'seekers' ? 700 : 600, color: '#000000', letterSpacing: '0.01em' }}>Seekers</span>
+        </button>
+
+        {/* Referrals Tab */}
+        <button
+          type="button"
+          onClick={() => {
+            playClickSound();
+            setActiveTab('referrals');
+          }}
+          style={{ flex: 1, background: 'none', border: 'none', cursor: 'pointer', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '2px', color: activeTab === 'referrals' ? '#000000' : '#475569', transition: 'color 0.2s', padding: '4px 2px' }}
+        >
+          <Share2 style={{ width: '18px', height: '18px', color: '#000000' }} />
+          <span style={{ fontSize: '10px', fontWeight: activeTab === 'referrals' ? 700 : 600, color: '#000000', letterSpacing: '0.01em' }}>Referrals</span>
+        </button>
+
+        {/* GiGs Tab (Map Icon - strictly in the middle) */}
+        <button
+          type="button"
+          onClick={() => {
+            playClickSound();
+            setActiveTab('gigs');
+          }}
+          style={{ flex: 1, background: 'none', border: 'none', cursor: 'pointer', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '2px', color: activeTab === 'gigs' ? '#000000' : '#475569', transition: 'color 0.2s', padding: '4px 2px' }}
+        >
+          <Map style={{ width: '18px', height: '18px', color: '#000000' }} />
+          <span style={{ fontSize: '10px', fontWeight: activeTab === 'gigs' ? 700 : 600, color: '#000000', letterSpacing: '0.01em' }}>GiGs</span>
+        </button>
+
+        {/* Market Tab */}
+        <button
+          type="button"
+          onClick={() => {
+            playClickSound();
+            setActiveTab('market');
+          }}
+          style={{ flex: 1, background: 'none', border: 'none', cursor: 'pointer', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '2px', color: activeTab === 'market' ? '#000000' : '#475569', transition: 'color 0.2s', padding: '4px 2px' }}
+        >
+          <Store style={{ width: '18px', height: '18px', color: '#000000' }} />
+          <span style={{ fontSize: '10px', fontWeight: activeTab === 'market' ? 700 : 600, color: '#000000', letterSpacing: '0.01em' }}>Market</span>
+        </button>
+
+        {/* Profile Tab */}
+        <button
+          type="button"
+          onClick={() => {
+            playClickSound();
+            setActiveTab('profile');
+          }}
+          style={{ flex: 1, background: 'none', border: 'none', cursor: 'pointer', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '2px', color: activeTab === 'profile' ? '#000000' : '#475569', transition: 'color 0.2s', padding: '4px 2px' }}
+        >
+          <UserIcon style={{ width: '18px', height: '18px', color: '#000000' }} />
+          <span style={{ fontSize: '10px', fontWeight: activeTab === 'profile' ? 700 : 600, color: '#000000', letterSpacing: '0.01em' }}>Profile</span>
+        </button>
+      </nav>
+    </div>
+  );
+}
